@@ -201,5 +201,8 @@ class PrintersFromTest {
         assertNull(Printer(infoBoth, mapOf("img.p" to pUnavail)).pickImage)
         assertNull(Printer(infoBoth, mapOf("img.p" to pBlank)).pickImage)
         assertNull(Printer(infoBoth, emptyMap()).pickImage)
+        val infoTop = PrinterInfo("p", "SN", "X1C", "X1C", null, mapOf("image.top_image" to "img.t"), emptyList(), emptyList())
+        assertEquals("/api/image_proxy/img.t?v=v3", Printer(infoTop, mapOf("img.t" to Entity("img.t", "v3", JsonObject(emptyMap())))).topImage)
+        assertNull(Printer(infoTop, mapOf("img.t" to pBlank)).topImage); assertNull(Printer(infoBoth, mapOf("img.c" to cOk)).topImage)
     }
 }

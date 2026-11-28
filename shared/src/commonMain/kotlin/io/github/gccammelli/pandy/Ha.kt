@@ -398,6 +398,8 @@ class Printer(val info: PrinterInfo, private val states: Map<String, Entity>) {
     }
     val coverImage get() = (get("image.cover_image") ?: get("image.image"))?.takeIf { it.ok && it.state.isNotBlank() }?.let { imagePath(it) }
     val pickImage get() = get("image.pick_image")?.takeIf { it.ok && it.state.isNotBlank() }?.let { imagePath(it) }
+    /** The plate seen from above, framed as [pickImage] (direct mode reads it from the job file). */
+    val topImage get() = get("image.top_image")?.takeIf { it.ok && it.state.isNotBlank() }?.let { imagePath(it) }
     /** Objects on the plate: id → name (for Skip Parts). */
     val objects: Map<Int, String> get() = get("sensor.printable_objects")?.attrs?.o("objects")
         ?.mapNotNull { (k, v) -> k.toIntOrNull()?.let { it to ((v as? JsonPrimitive)?.contentOrNull ?: "") } }?.toMap().orEmpty()

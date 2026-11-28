@@ -330,6 +330,7 @@ fun lanEntities(c: LanConfig, r: JsonObject, online: Boolean, job: LanJob? = nul
     if (job != null) {
         add("image", "cover_image", job.key, uid = "cover_image")
         if (job.pick != null) add("image", "pick_image", job.key, uid = "pick_image")
+        if (job.top != null) add("image", "top_image", job.key, uid = "top_image")
         add("sensor", "printable_objects", job.objects.size, buildJsonObject { putJsonObject("objects") { job.objects.forEach { (k, v) -> put("$k", v) } } })
     }
     val skipped = (p["s_obj"] as? JsonArray).orEmpty()
@@ -421,7 +422,8 @@ private fun trayAttrs(t: JsonObject, name: String, active: Boolean, slot: Int) =
 /** Looks for a job's 3MF before giving up until the job changes. */
 internal const val JOB_LOOKUPS = 3
 
-class LanJob(val key: String, val cover: ByteArray?, val pick: ByteArray?, val objects: Map<Int, String>)
+/** The running job's pictures: [cover] the plate as Bambu Studio draws it, [pick] its parts painted by id, [top] the plate seen from above, framed as [pick]. */
+class LanJob(val key: String, val cover: ByteArray?, val pick: ByteArray?, val objects: Map<Int, String>, val top: ByteArray? = null)
 
 data class LanRow(val device: String, val domain: String, val key: String, val uid: String, val id: String, val deviceModel: String = "", val trayAmsId: Int? = null)
 
@@ -577,7 +579,8 @@ class DirectPrinter(
                 }.getOrNull()
                 LanJob(key, entry(".*Metadata/plate_$plate\\.png", "Metadata/plate_$plate\\.png", ".*Metadata/plate_\\d+\\.png", "Metadata/.*\\.png"),
                     entry(".*Metadata/pick_$plate\\.png", "Metadata/pick_$plate\\.png"),
-                    entry(".*Metadata/slice_info\\.config", "Metadata/slice_info\\.config")?.decodeToString()?.let { sliceObjects(it, plate) }.orEmpty())
+                    entry(".*Metadata/slice_info\\.config", "Metadata/slice_info\\.config")?.decodeToString()?.let { sliceObjects(it, plate) }.orEmpty(),
+                    entry(".*Metadata/top_$plate\\.png", "Metadata/top_$plate\\.png"))
             }
             if (jobLoading != key) return@launch // a newer job is being looked for; this result is stale
             job = result
@@ -996,7 +999,7 @@ class DirectPrinter(
     override suspend fun bytes(path: String): ByteArray {
         if (path.startsWith("/api/image_proxy/")) {
             val j = job ?: throw ApiException("No job picture")
-            return (if ("pick_image" in path) j.pick else j.cover) ?: throw ApiException("No job picture")
+            return (if ("pick_image" in path) j.pick else if ("top_image" in path) j.top else j.cover) ?: throw ApiException("No job picture")
         }
         if (path.startsWith("/api/bambu_lab/file_cache/")) return cachedFile(path.removePrefix("/api/bambu_lab/file_cache/"))
         if (!path.startsWith("/api/camera_proxy/")) throw ApiException(NEEDS_HA)

@@ -122,6 +122,22 @@ class DirectPrinterCoverageTest {
         } finally { printer.stop() }
     }
 
+    @Test fun aJobsViewFromAboveIsServedForSkipParts() = runBlocking<Unit> {
+        val files = mutableMapOf("/cache/Panda.3mf" to storedZip("Metadata/plate_2.png" to "cover", "Metadata/pick_2.png" to "pick", "Metadata/top_2.png" to "top", "Metadata/top_1.png" to "other plate"))
+        val printer = DirectPrinter(config, true, { Link(report("Panda", "plate_2.gcode")) }, { Files(files) })
+        try {
+            printer.ws(listOf(buildJsonObject { put("type", "config/entity_registry/list") }))
+            var seen = false
+            val stream = CoroutineScope(Dispatchers.Default).launch {
+                printer.stream(buildJsonObject {}) { ev -> if (ev.o("a")?.keys?.any { it.endsWith("top_image") } == true) seen = true }
+            }
+            withTimeout(5000) { while (!seen) delay(25) }
+            stream.cancel()
+            assertEquals("top", printer.bytes("/api/image_proxy/image.pandy_test123_top_image?v=k").decodeToString())
+            assertEquals("pick", printer.bytes("/api/image_proxy/image.pandy_test123_pick_image?v=k").decodeToString())
+        } finally { printer.stop() }
+    }
+
     @Test fun aDirectPrinterThatCannotBeReachedIsStoppedAndHomeAssistantTakesOver() = runBlocking<Unit> {
         var closed = 0
         val unreachable = DirectPrinter(config, true, { object : LanLink {

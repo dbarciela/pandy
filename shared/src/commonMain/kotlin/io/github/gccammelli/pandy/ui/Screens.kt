@@ -95,7 +95,9 @@ fun SkipScreen(p: Printer) {
     val objects = p.objects
     val skipped = p.skipped
     val pick by produceState<ImageBitmap?>(null, p.pickImage) { value = p.pickImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull() } }
-    val cover by produceState<ImageBitmap?>(null, p.coverImage) { value = p.coverImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull() } }
+    // The plate from above, as the printer's own screen shows it: the pick map is drawn from that camera, so the cover
+    // picture (Bambu Studio's angled view) would put the highlights beside the parts.
+    val top by produceState<ImageBitmap?>(null, p.topImage) { value = p.topImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull() } }
     Page("Skip Parts", { Nav.back() }, bottom = {
         Row(Modifier.fillMaxWidth().background(C.Card).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -120,27 +122,43 @@ fun SkipScreen(p: Printer) {
                         val x = (o.x / size.width * img.width).toInt().coerceIn(0, img.width - 1)
                         val y = (o.y / size.height * img.height).toInt().coerceIn(0, img.height - 1)
                         val px = IntArray(1); img.readPixels(px, x, y, 1, 1)
-                        val c = px[0]
-                        if ((c ushr 24) == 0) return@detectTapGestures
-                        val id = ((c shr 16) and 0xFF) or (((c shr 8) and 0xFF) shl 8) or ((c and 0xFF) shl 16)
+                        val id = PickMap.of(px, 1, 1).ids[0]
+                        if (id < 0) return@detectTapGestures
                         if (id in objects && id !in skipped) { if (id in chosen) chosen.remove(id) else chosen.add(id) }
                     }
                 }) {
-                cover?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-                // Picked parts get the accent over them; skipped ones are greyed out.
+                top?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                // Picked parts get the accent, skipped ones are greyed out. Without the view from above, every part is
+                // drawn flat from the pick map, outlined, as on the printer's screen.
                 val img = pick
                 if (img != null) {
-                    val acc = C.Accent
-                    val px = remember(img) { IntArray(img.width * img.height).also { img.readPixels(it) } }
+                    val map = remember(img) { PickMap.of(IntArray(img.width * img.height).also { img.readPixels(it) }, img.width, img.height) }
+                    val acc = C.Accent; val part = C.Sub
+                    val flat = top == null
+                    val picked = chosen.toSet(); val gone = skipped.toSet()
                     Canvas(Modifier.fillMaxSize()) {
-                        val sx = size.width / img.width; val sy = size.height / img.height
-                        val step = 2
-                        for (y in 0 until img.height step step) for (x in 0 until img.width step step) {
-                            val c = px[y * img.width + x]
-                            if ((c ushr 24) == 0) continue
-                            val id = ((c shr 16) and 0xFF) or (((c shr 8) and 0xFF) shl 8) or ((c and 0xFF) shl 16)
-                            val col = when (id) { in chosen -> acc.copy(alpha = .55f); in skipped -> Color(0xAA888888); else -> continue }
-                            drawRect(col, androidx.compose.ui.geometry.Offset(x * sx, y * sy), androidx.compose.ui.geometry.Size(sx * step, sy * step))
+                        val sx = size.width / map.width; val sy = size.height / map.height
+                        fun colour(i: Int): Color? {
+                            val id = map.ids[i]
+                            if (id < 0) return null
+                            val edge = map.edges[i]
+                            return when {
+                                id in picked -> if (edge) acc else acc.copy(alpha = if (flat) .8f else .55f)
+                                id in gone -> Color(0xAA888888)
+                                flat -> if (edge) part else part.copy(alpha = .45f)
+                                else -> null
+                            }
+                        }
+                        // One rectangle per run of a row in the same colour.
+                        for (y in 0 until map.height) {
+                            var x = 0
+                            while (x < map.width) {
+                                val col = colour(y * map.width + x)
+                                var end = x + 1
+                                while (end < map.width && colour(y * map.width + end) == col) end++
+                                if (col != null) drawRect(col, androidx.compose.ui.geometry.Offset(x * sx, y * sy), androidx.compose.ui.geometry.Size((end - x) * sx + .5f, sy + .5f))
+                                x = end
+                            }
                         }
                     }
                 }
@@ -166,6 +184,37 @@ fun SkipScreen(p: Printer) {
         text = { T("Skipped parts can't be printed again in this job.", 14.sp, C.Sub) },
         confirmButton = { TextButton({ confirm = false; p.skip(chosen.toList(), err); chosen.clear() }) { T("Skip", 15.sp, C.Accent, FontWeight.Medium) } },
         dismissButton = { TextButton({ confirm = false }) { T("Cancel", 15.sp, C.Sub) } })
+}
+
+/**
+ * A job's pick map: the part id under each pixel (-1 where there is none) and whether the pixel is on a part's outline.
+ * Bambu Studio paints each part in a colour that encodes its id (red + green·256 + blue·65536).
+ */
+class PickMap(val width: Int, val height: Int, val ids: IntArray, val edges: BooleanArray) {
+    companion object {
+        fun of(argb: IntArray, width: Int, height: Int): PickMap {
+            val raw = IntArray(width * height) { i ->
+                val c = argb[i]
+                if ((c ushr 24) == 0) -1 else ((c shr 16) and 0xFF) or (((c shr 8) and 0xFF) shl 8) or ((c and 0xFF) shl 16)
+            }
+            // Bambu Studio's render leaves 1-pixel cracks inside big parts; a gap with the same part on both sides is that part.
+            val ids = IntArray(width * height) { i ->
+                val x = i % width; val y = i / width
+                when {
+                    raw[i] >= 0 -> raw[i]
+                    x in 1 until width - 1 && raw[i - 1] >= 0 && raw[i - 1] == raw[i + 1] -> raw[i - 1]
+                    y in 1 until height - 1 && raw[i - width] >= 0 && raw[i - width] == raw[i + width] -> raw[i - width]
+                    else -> -1
+                }
+            }
+            val edges = BooleanArray(width * height) { i ->
+                val id = ids[i]; val x = i % width; val y = i / width
+                id >= 0 && (x == 0 || y == 0 || x == width - 1 || y == height - 1 ||
+                    ids[i - 1] != id || ids[i + 1] != id || ids[i - width] != id || ids[i + width] != id)
+            }
+            return PickMap(width, height, ids, edges)
+        }
+    }
 }
 
 @Composable
