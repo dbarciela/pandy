@@ -121,7 +121,7 @@ class LanCoverageTest {
         assertEquals("k", withPick.value("cover_image")); assertEquals("k", withPick.value("pick_image")); assertEquals("1", withPick.value("printable_objects"))
         val coverOnly = rows("""{}""", job = LanJob("k", byteArrayOf(1), null, emptyMap()))
         assertNull(coverOnly.value("pick_image")); assertEquals("X1C", coverOnly.value("printer_name"))
-        assertNull(withPick.value("top_image"))
+        assertEquals("", withPick.value("top_image"))
         assertEquals("k", rows("""{}""", job = LanJob("k", byteArrayOf(1), byteArrayOf(2), emptyMap(), top = byteArrayOf(3))).value("top_image"))
         assertEquals("Shop", rows("""{}""", config = cfg.copy(name = "Shop")).value("printer_name"))
         val cold = rows("""{"chamber_temper":30}""", config = cfg.copy(model = "P1S"))

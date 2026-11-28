@@ -330,7 +330,8 @@ fun lanEntities(c: LanConfig, r: JsonObject, online: Boolean, job: LanJob? = nul
     if (job != null) {
         add("image", "cover_image", job.key, uid = "cover_image")
         if (job.pick != null) add("image", "pick_image", job.key, uid = "pick_image")
-        if (job.top != null) add("image", "top_image", job.key, uid = "top_image")
+        // Always there with a job, blank without a view from above, so a later job can't keep the previous one's.
+        add("image", "top_image", if (job.top != null) job.key else "", uid = "top_image")
         add("sensor", "printable_objects", job.objects.size, buildJsonObject { putJsonObject("objects") { job.objects.forEach { (k, v) -> put("$k", v) } } })
     }
     val skipped = (p["s_obj"] as? JsonArray).orEmpty()

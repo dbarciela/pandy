@@ -97,7 +97,13 @@ fun SkipScreen(p: Printer) {
     val pick by produceState<ImageBitmap?>(null, p.pickImage) { value = p.pickImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull() } }
     // The plate from above, as the printer's own screen shows it: the pick map is drawn from that camera, so the cover
     // picture (Bambu Studio's angled view) would put the highlights beside the parts.
-    val top by produceState<ImageBitmap?>(null, p.topImage) { value = p.topImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull() } }
+    var topFailed by remember(p.topImage) { mutableStateOf(false) }
+    val top by produceState<ImageBitmap?>(null, p.topImage) {
+        value = p.topImage?.let { runCatching { decodeImage(Repo.ha!!.bytes(it), 512) }.getOrNull().also { b -> topFailed = b == null } }
+    }
+    // No view from above (or it can't be read): each part is drawn flat from the pick map, as on the printer's screen.
+    val flat = p.topImage == null || topFailed
+    val map = remember(pick) { pick?.let { img -> PickMap.of(IntArray(img.width * img.height).also { img.readPixels(it) }, img.width, img.height) } }
     Page("Skip Parts", { Nav.back() }, bottom = {
         Row(Modifier.fillMaxWidth().background(C.Card).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -116,51 +122,30 @@ fun SkipScreen(p: Printer) {
     }) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Box(Modifier.fillMaxWidth().aspectRatio(1f).padding(16.dp).clip(RoundedCornerShape(12.dp)).background(C.Fill)
-                .pointerInput(pick, skipped) {
+                .pointerInput(map, skipped) {
                     detectTapGestures { o ->
-                        val img = pick ?: return@detectTapGestures
-                        val x = (o.x / size.width * img.width).toInt().coerceIn(0, img.width - 1)
-                        val y = (o.y / size.height * img.height).toInt().coerceIn(0, img.height - 1)
-                        val px = IntArray(1); img.readPixels(px, x, y, 1, 1)
-                        val id = PickMap.of(px, 1, 1).ids[0]
+                        val m = map ?: return@detectTapGestures
+                        val x = (o.x / size.width * m.width).toInt().coerceIn(0, m.width - 1)
+                        val y = (o.y / size.height * m.height).toInt().coerceIn(0, m.height - 1)
+                        val id = m.ids[y * m.width + x]
                         if (id < 0) return@detectTapGestures
                         if (id in objects && id !in skipped) { if (id in chosen) chosen.remove(id) else chosen.add(id) }
                     }
                 }) {
-                top?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-                // Picked parts get the accent, skipped ones are greyed out. Without the view from above, every part is
-                // drawn flat from the pick map, outlined, as on the printer's screen.
-                val img = pick
-                if (img != null) {
-                    val map = remember(img) { PickMap.of(IntArray(img.width * img.height).also { img.readPixels(it) }, img.width, img.height) }
+                if (!flat) top?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                // Picked parts get the accent, skipped ones are greyed out; drawn once per change, pixel for pixel.
+                if (map != null) {
                     val acc = C.Accent; val part = C.Sub
-                    val flat = top == null
                     val picked = chosen.toSet(); val gone = skipped.toSet()
-                    Canvas(Modifier.fillMaxSize()) {
-                        val sx = size.width / map.width; val sy = size.height / map.height
-                        fun colour(i: Int): Color? {
-                            val id = map.ids[i]
-                            if (id < 0) return null
-                            val edge = map.edges[i]
-                            return when {
-                                id in picked -> if (edge) acc else acc.copy(alpha = if (flat) .8f else .55f)
-                                id in gone -> Color(0xAA888888)
-                                flat -> if (edge) part else part.copy(alpha = .45f)
-                                else -> null
-                            }
+                    val overlay = remember(map, picked, gone, flat, acc, part) { map.overlay { id, edge ->
+                        when {
+                            id in picked -> if (edge) acc else acc.copy(alpha = if (flat) .8f else .55f)
+                            id in gone -> Color(0xAA888888)
+                            flat -> if (edge) part else part.copy(alpha = .45f)
+                            else -> null
                         }
-                        // One rectangle per run of a row in the same colour.
-                        for (y in 0 until map.height) {
-                            var x = 0
-                            while (x < map.width) {
-                                val col = colour(y * map.width + x)
-                                var end = x + 1
-                                while (end < map.width && colour(y * map.width + end) == col) end++
-                                if (col != null) drawRect(col, androidx.compose.ui.geometry.Offset(x * sx, y * sy), androidx.compose.ui.geometry.Size((end - x) * sx + .5f, sy + .5f))
-                                x = end
-                            }
-                        }
-                    }
+                    } }
+                    Image(overlay, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds, filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
                 }
                 T("Front", 11.sp, C.Sub, modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp))
             }
@@ -214,6 +199,25 @@ class PickMap(val width: Int, val height: Int, val ids: IntArray, val edges: Boo
             }
             return PickMap(width, height, ids, edges)
         }
+    }
+
+    /** The map painted in [colour] (null: nothing), one rectangle per run of a row, at the map's own size. */
+    fun overlay(colour: (id: Int, edge: Boolean) -> Color?): ImageBitmap {
+        val bmp = ImageBitmap(width, height)
+        val canvas = androidx.compose.ui.graphics.Canvas(bmp)
+        val paint = androidx.compose.ui.graphics.Paint().apply { isAntiAlias = false }
+        for (y in 0 until height) {
+            var x = 0
+            while (x < width) {
+                val i = y * width + x
+                val col = if (ids[i] < 0) null else colour(ids[i], edges[i])
+                var end = x + 1
+                while (end < width && ids[y * width + end].let { id -> (if (id < 0) null else colour(id, edges[y * width + end])) == col }) end++
+                if (col != null) { paint.color = col; canvas.drawRect(x.toFloat(), y.toFloat(), end.toFloat(), y + 1f, paint) }
+                x = end
+            }
+        }
+        return bmp
     }
 }
 
