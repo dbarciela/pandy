@@ -81,7 +81,7 @@ class Studio(private var platform: Platform, private val scope: CoroutineScope) 
         scene.bed = Bed() // the previous printer's bed must not stay if the new engine fails to load
         printers = emptyList(); processes = emptyList(); filamentChoices = emptyList()
         overrides.clear(); filaments.clear(); syncColors()
-        scene.objects.forEach { it.filament = 0 }
+        scene.allObjects.forEach { it.filament = 0 }
         return load(preferred, preferRequested = true)
     }
 
@@ -196,7 +196,7 @@ class Studio(private var platform: Platform, private val scope: CoroutineScope) 
     fun removeFilament(slot: Int) {
         if (filaments.size <= 1) return
         filaments.removeAt(slot)
-        scene.objects.forEach { if (it.filament >= filaments.size) it.filament = 0 }
+        scene.allObjects.forEach { if (it.filament >= filaments.size) it.filament = 0 }
         syncColors(); invalidate()
     }
 
@@ -237,29 +237,72 @@ class Studio(private var platform: Platform, private val scope: CoroutineScope) 
     }
 
     /**
-     * Puts a file's models on the plate. A 3MF project (its own plates and print settings, as MakerWorld's) gives the
-     * objects of its [plate] only, geometry and placement: Studio slices them with its own settings.
+     * Puts a file's models on the plate being edited. A 3MF project (its own plates and print settings, as MakerWorld's)
+     * adds its plates after the others, geometry and placement only: Studio slices them with its own settings.
      */
-    fun addFile(name: String, bytes: ByteArray, plate: Int = 1) {
-        val project = name.lowercase().endsWith(".3mf") && runCatching { requirePlainEditorModel(bytes) }.isFailure
-        val objects = if (name.lowercase().endsWith(".3mf")) {
-            ThreeMf.read(bytes, if (project) projectPlateObjects(bytes, plate) else null).also { require(it.isNotEmpty()) { "Plate $plate of this project has no objects." } }
+    fun addFile(name: String, bytes: ByteArray) {
+        if (isProject(name, bytes)) {
+            val plates = projectScenePlates(bytes, projectPlates(bytes))
+            // The project's first plate fills the plate being edited when that one is empty and last, so the plates stay in order.
+            val first = if (scene.objects.isEmpty() && scene.current == scene.plates.lastIndex) scene.current else scene.addPlate()
+            scene.plates[first].name = plates[0].name; scene.plates[first].objects.addAll(plates[0].objects)
+            plates.drop(1).forEach { scene.plates.add(it) }
+            scene.selectPlate(first); scene.touch(); invalidate()
+            return
         }
+        val objects = if (name.lowercase().endsWith(".3mf")) ThreeMf.read(bytes).also { require(it.isNotEmpty()) { "This file has no objects." } }
         else listOf(SceneObject(name.substringBeforeLast('.'), Stl.read(bytes), Mat4.identity()))
-        val added = objects.map { o ->
+        objects.forEach { o ->
             PlateObject.of(scene.newId(), o).also { po ->
                 // Drop new models in the middle of the bed when they come from a file with no placement of their own.
                 if (!name.lowercase().endsWith(".3mf") || objects.size == 1) { po.x = scene.bed.centerX; po.y = scene.bed.centerY }
                 scene.add(po)
             }
         }
-        // A project's plates sit side by side in its build: keep the plate's layout, centred on this bed.
-        if (project && added.size > 1) added.map { it.worldBounds() }.reduce { a, b -> a.union(b) }.let { all ->
-            val dx = scene.bed.centerX - all.center.x; val dy = scene.bed.centerY - all.center.y
-            added.forEach { it.x += dx; it.y += dy }
-        }
-        if (scene.objects.size > 1 && objects.size >= 1 && !name.lowercase().endsWith(".3mf")) scene.arrange()
+        if (scene.objects.size > 1 && !name.lowercase().endsWith(".3mf")) scene.arrange()
         invalidate()
+    }
+
+    /** Opens a 3MF project in place of what is in the editor: all its plates, editing its plate [plate] (plater id). */
+    fun openProject(bytes: ByteArray, plate: Int = 1) {
+        val project = projectPlates(bytes)
+        scene.replacePlates(projectScenePlates(bytes, project), project.orEmpty().indexOfFirst { it.id == plate }.coerceAtLeast(0))
+        invalidate()
+    }
+
+    /** Edits plate [index] (0-based): a slice is of one plate, so the last one no longer shows. */
+    fun selectPlate(index: Int) { if (index != scene.current) { scene.selectPlate(index); invalidate() } }
+
+    fun addPlate() { scene.selectPlate(scene.addPlate()); invalidate() }
+
+    fun removePlate(index: Int) { scene.removePlate(index); invalidate() }
+
+    /** Moves an object to plate [target], or to a new plate when [target] is past the last one. */
+    fun moveToPlate(id: Long, target: Int) {
+        require(target >= 0) { "There is no plate ${target + 1}." }
+        if (scene.objects.none { it.id == id }) return
+        scene.moveToPlate(id, if (target in scene.plates.indices) target else scene.addPlate())
+        invalidate()
+    }
+
+    /**
+     * A project's plates as Studio edits them. Each keeps its own layout, centred on this bed: in the build, Bambu Studio
+     * puts plates side by side, so their positions are far off the first plate.
+     */
+    private fun projectScenePlates(bytes: ByteArray, project: List<ProjectPlate>?): List<ScenePlate> {
+        val items = ThreeMf.readBuild(bytes)
+        val plates = project?.takeIf { it.isNotEmpty() } ?: listOf(ProjectPlate(1, "", items.map { it.first }.toSet()))
+        require(plates.any { p -> items.any { it.first in p.instances } }) { "This project has no objects." }
+        return plates.map { p ->
+            ScenePlate(p.name).also { sp ->
+                val added = items.filter { it.first in p.instances }.map { PlateObject.of(scene.newId(), it.second) }
+                added.map { it.worldBounds() }.reduceOrNull { a, b -> a.union(b) }?.let { all ->
+                    val dx = scene.bed.centerX - all.center.x; val dy = scene.bed.centerY - all.center.y
+                    added.forEach { it.x += dx; it.y += dy }
+                }
+                sp.objects.addAll(added)
+            }
+        }
     }
 
     fun job(): SliceJob? {
@@ -312,6 +355,9 @@ class Studio(private var platform: Platform, private val scope: CoroutineScope) 
     fun cancel() { sliceJob?.cancel(); state = SliceState.Idle }
 
     companion object {
+        /** Whether a file is a 3MF project (plates, print settings) rather than a plain model. Unpacks the file. */
+        fun isProject(name: String, bytes: ByteArray) = name.lowercase().endsWith(".3mf") && runCatching { requirePlainEditorModel(bytes) }.isFailure
+
         /** Bambu Studio's CLI logs its steps; these map to the progress shown while slicing. */
         private val STEPS = listOf(
             "load_" to ("Reading the plate" to .05f), "Initializing StaticPrintConfigs" to ("Starting" to .02f),

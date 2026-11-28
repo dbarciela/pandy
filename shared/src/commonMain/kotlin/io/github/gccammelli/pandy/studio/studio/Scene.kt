@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import io.github.gccammelli.pandy.studio.gcode.GcodeModel
 import io.github.gccammelli.pandy.studio.io.SceneObject
 import io.github.gccammelli.pandy.studio.model.Box
@@ -92,9 +93,23 @@ class PlateObject(val id: Long, name: String, val mesh: Mesh) {
 
 enum class ViewMode { PREPARE, PREVIEW }
 
-/** Everything the 3D view draws. Changes bump [version], which the view watches to redraw. */
-class Scene {
+/** One build plate of the project: its objects, and the name the project gave it (blank when it has none). */
+class ScenePlate(name: String = "") {
+    var name by mutableStateOf(name)
     val objects = mutableStateListOf<PlateObject>()
+}
+
+/**
+ * Everything the 3D view draws: the plate being edited ([current]) of the project's [plates], each sliced on its own as
+ * in Bambu Studio. Changes bump [version], which the view watches to redraw.
+ */
+class Scene {
+    val plates = mutableStateListOf(ScenePlate())
+    var current by mutableIntStateOf(0); private set
+    /** The objects of the plate being edited. */
+    val objects get() = plates[current.coerceIn(0, plates.lastIndex)].objects
+    /** Objects on every plate. */
+    val allObjects get() = plates.flatMap { it.objects }
     var selected by mutableStateOf<Long?>(null)
     var bed by mutableStateOf(Bed())
     var mode by mutableStateOf(ViewMode.PREPARE)
@@ -112,7 +127,48 @@ class Scene {
     val selection get() = objects.firstOrNull { it.id == selected }
 
     fun add(o: PlateObject) { objects.add(o); selected = o.id; touch() }
-    fun remove(id: Long) { objects.removeAll { it.id == id }; if (selected == id) selected = null; touch() }
+    fun remove(id: Long) { plates.forEach { p -> p.objects.removeAll { it.id == id } }; if (selected == id) selected = null; touch() }
+
+    /** Edits plate [index] (0-based); the selection stays with the plate it was on. */
+    fun selectPlate(index: Int) {
+        require(index in plates.indices) { "There is no plate ${index + 1}." }
+        if (index == current) return
+        current = index; selected = null; touch()
+    }
+
+    /** Adds an empty plate after the others; its index. */
+    fun addPlate(name: String = ""): Int { plates.add(ScenePlate(name)); return plates.lastIndex }
+
+    /** Removes plate [index]; the last plate left is emptied instead, so there is always one to edit. */
+    fun removePlate(index: Int) {
+        require(index in plates.indices) { "There is no plate ${index + 1}." }
+        Snapshot.withMutableSnapshot { // readers never see the list and [current] out of step
+            if (plates.size == 1) { plates[0].objects.clear(); plates[0].name = "" }
+            else {
+                val next = if (index < current || current == plates.lastIndex) current - 1 else current
+                plates.removeAt(index); current = next.coerceIn(0, plates.lastIndex)
+            }
+            if (plates.size == 1 || index == current || objects.none { it.id == selected }) selected = null
+        }
+        touch()
+    }
+
+    /** Puts these plates in place of the current ones and edits plate [select]. */
+    fun replacePlates(with: List<ScenePlate>, select: Int = 0) {
+        require(with.isNotEmpty()) { "A project needs a plate." }
+        Snapshot.withMutableSnapshot { plates.clear(); plates.addAll(with); current = select.coerceIn(0, plates.lastIndex); selected = null }
+        touch()
+    }
+
+    /** Moves object [id] from the plate being edited to plate [target], where it keeps its place on the bed. */
+    fun moveToPlate(id: Long, target: Int) {
+        require(target in plates.indices) { "There is no plate ${target + 1}." }
+        if (target == current) return
+        val o = objects.firstOrNull { it.id == id } ?: return
+        objects.remove(o); plates[target].objects.add(o)
+        if (selected == id) selected = null
+        touch()
+    }
 
     /** Lays objects out in rows from the bed's front-left corner, 8 mm apart, largest first (a simple arrange). */
     fun arrange(gap: Float = 8f) {
@@ -137,6 +193,6 @@ class Scene {
             b.max.y > bed.originY + bed.depth + 0.01f || b.max.z > bed.height + 0.01f || bed.excludes(b.min.x, b.min.y, b.max.x, b.max.y)
     }
 
-    /** The plate as the slicer gets it: every object with its final placement. */
+    /** The plate being edited as the slicer gets it: every object with its final placement. */
     fun sceneObjects(): List<SceneObject> = objects.map { SceneObject(it.name, it.mesh, it.transform()) }
 }

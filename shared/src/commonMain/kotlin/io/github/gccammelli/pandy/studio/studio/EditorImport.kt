@@ -15,18 +15,30 @@ fun requirePlainEditorModel(bytes: ByteArray) {
     require(entries.any { it.endsWith(".model", ignoreCase = true) }) { "This file has no 3MF model." }
 }
 
+/** A plate of a project: its plater id, its name (blank when it has none) and its object instances (object id, instance number). */
+data class ProjectPlate(val id: Int, val name: String, val instances: Set<Pair<String, Int>>)
+
 /**
- * The object instances a project puts on [plate] (object id, instance number), from its plate settings; null when the
- * project names no plates, so every object is taken. One object can have instances on several plates.
+ * A project's plates in plate order, from its plate settings; null when the project names no plates, so every object is
+ * taken. One object can have instances on several plates.
  */
-fun projectPlateObjects(bytes: ByteArray, plate: Int): Set<Pair<String, Int>>? {
+fun projectPlates(bytes: ByteArray): List<ProjectPlate>? {
     val config = Zip.read(bytes).entries.firstOrNull { it.key.equals("Metadata/model_settings.config", ignoreCase = true) }?.value?.decodeToString() ?: return null
     fun meta(block: String, key: String) = Regex("""<metadata\s+key="$key"\s+value="([^"]*)"""").findAll(block).map { it.groupValues[1] }.toList()
     val plates = Regex("""<plate>(.*?)</plate>""", RegexOption.DOT_MATCHES_ALL).findAll(config).map { it.groupValues[1] }.toList()
     if (plates.isEmpty()) return null
-    val block = plates.firstOrNull { meta(it, "plater_id").firstOrNull()?.toIntOrNull() == plate } ?: return emptySet()
-    return Regex("""<model_instance>(.*?)</model_instance>""", RegexOption.DOT_MATCHES_ALL).findAll(block).mapNotNull { m ->
-        val inst = m.groupValues[1]
-        meta(inst, "object_id").firstOrNull()?.let { it to (meta(inst, "instance_id").firstOrNull()?.toIntOrNull() ?: 0) }
-    }.toSet()
+    return plates.mapNotNull { block ->
+        val id = meta(block, "plater_id").firstOrNull()?.toIntOrNull() ?: return@mapNotNull null
+        val instances = Regex("""<model_instance>(.*?)</model_instance>""", RegexOption.DOT_MATCHES_ALL).findAll(block).mapNotNull { m ->
+            val inst = m.groupValues[1]
+            meta(inst, "object_id").firstOrNull()?.let { it to (meta(inst, "instance_id").firstOrNull()?.toIntOrNull() ?: 0) }
+        }.toSet()
+        ProjectPlate(id, unescapeXml(meta(block, "plater_name").firstOrNull().orEmpty()).trim(), instances)
+    }.sortedBy { it.id }
 }
+
+/** The object instances a project puts on [plate]; null when the project names no plates, so every object is taken. */
+fun projectPlateObjects(bytes: ByteArray, plate: Int): Set<Pair<String, Int>>? =
+    projectPlates(bytes)?.let { plates -> plates.firstOrNull { it.id == plate }?.instances ?: emptySet() }
+
+private fun unescapeXml(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")

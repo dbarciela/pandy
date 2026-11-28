@@ -66,10 +66,10 @@ fun Home(studio: Studio, nav: StudioNav) {
                     T("Open a model", 16.sp, C.Accent, FontWeight.Medium)
                 }
             }
-            if (studio.scene.objects.isNotEmpty()) {
+            if (studio.scene.allObjects.isNotEmpty()) {
                 Gap(10.dp)
                 Box(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(22.dp)).background(Color.White.copy(alpha = .18f)).clickable { nav.go(StudioScreen.Plate) },
-                    contentAlignment = Alignment.Center) { T("Back to the plate (${studio.scene.objects.size})", 15.sp, Color.White, FontWeight.Medium) }
+                    contentAlignment = Alignment.Center) { T("Back to the plate (${studio.scene.allObjects.size})", 15.sp, Color.White, FontWeight.Medium) }
             }
         }
         StudioSession.notice?.let { Gap(8.dp); T(it, 13.sp, C.Red) }

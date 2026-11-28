@@ -20,14 +20,17 @@ object ThreeMf {
      * The build's objects; [only]: just these (object id, instance number) build items, one plate of a project. An
      * object's instances are its build items in order.
      */
-    fun read(bytes: ByteArray, only: Set<Pair<String, Int>>? = null): List<SceneObject> {
+    fun read(bytes: ByteArray, only: Set<Pair<String, Int>>? = null): List<SceneObject> = readBuild(bytes, only).map { it.second }
+
+    /** The build's objects, each with its (object id, instance number): a project's plates name them so. */
+    fun readBuild(bytes: ByteArray, only: Set<Pair<String, Int>>? = null): List<Pair<Pair<String, Int>, SceneObject>> {
         val entries=try { Zip.read(bytes) } catch(e: Exception) { throw IllegalArgumentException("Invalid 3MF ZIP: ${e.message}",e) }
         val primary=entries["3D/3dmodel.model"] ?: entries.entries.firstOrNull { it.key.endsWith(".model") }?.value
             ?: throw IllegalArgumentException("3MF archive has no model document")
         val docs=HashMap<String,Model>()
         fun document(path:String, data:ByteArray):Model = docs.getOrPut(path) { parseModel(data.decodeToString()) }
         val rootModel=document("3D/3dmodel.model",primary)
-        val result=ArrayList<SceneObject>();val builds=rootModel.root.child("build")?.children.orEmpty().filter { it.name.local()=="item" }
+        val result=ArrayList<Pair<Pair<String,Int>,SceneObject>>();val builds=rootModel.root.child("build")?.children.orEmpty().filter { it.name.local()=="item" }
         var number=1; val seen=HashMap<String,Int>()
         for(item in builds) {
             val objectId=item.attrs["objectid"] ?: throw IllegalArgumentException("3MF build item has no objectid")
@@ -38,7 +41,7 @@ object ThreeMf {
             val transform=parseTransform(item.attrs["transform"])
             val scaled=scaleMesh(mesh,rootModel.unit)
             val mmTransform=Mat4.translation(transform.m[12]*rootModel.unit,transform.m[13]*rootModel.unit,transform.m[14]*rootModel.unit) * Mat4(floatArrayOf(transform.m[0],transform.m[1],transform.m[2],0f,transform.m[4],transform.m[5],transform.m[6],0f,transform.m[8],transform.m[9],transform.m[10],0f,0f,0f,0f,1f))
-            result.add(SceneObject(node.attrs["name"] ?: "Object $number",scaled,mmTransform));number++
+            result.add((objectId to instance) to SceneObject(node.attrs["name"] ?: "Object $number",scaled,mmTransform));number++
         }
         return result
     }

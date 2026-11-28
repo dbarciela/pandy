@@ -10,8 +10,11 @@ import io.github.gccammelli.pandy.Printer
 import io.github.gccammelli.pandy.printers
 import io.github.gccammelli.pandy.ui.debugDownload
 import io.github.gccammelli.pandy.loadedSpools
+import io.github.gccammelli.pandy.studio.io.SceneObject
 import io.github.gccammelli.pandy.studio.io.Stl
+import io.github.gccammelli.pandy.studio.io.ThreeMf
 import io.github.gccammelli.pandy.studio.io.Zip
+import io.github.gccammelli.pandy.studio.model.Mat4
 import io.github.gccammelli.pandy.studio.model.Shapes
 import io.github.gccammelli.pandy.studio.slicer.EngineInfo
 import io.github.gccammelli.pandy.studio.studio.Studio
@@ -136,6 +139,22 @@ class StudioIntegrationTest {
         Nav.tab = 1
         assertFalse(Nav.back()) // on another tab the editor keeps its place
         assertEquals(StudioScreen.Plate, StudioSession.nav.current)
+    }
+
+    @Test fun openInStudioReplacesTheEditorWithTheProjectsPlates() {
+        val cube = Shapes.box(10f, 10f, 10f)
+        val model = ThreeMf.writePlain(listOf(SceneObject("one", cube, Mat4.translation(100f, 100f, 0f)), SceneObject("two", cube, Mat4.translation(400f, 100f, 0f))))
+        val plates = """<config><plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/></model_instance></plate>
+            <plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="2"/></model_instance></plate></config>"""
+        val project = Zip.write(Zip.read(model).toList() + listOf("Metadata/model_settings.config" to plates.encodeToByteArray(), "Metadata/project_settings.config" to "{}".encodeToByteArray()))
+        val s = runBlocking { StudioSession.start(StudioTestHost(), null, this) }
+        s.addSample("leftover", cube)
+        // Opened twice, as from the print sheet's "Open in Studio" on another plate: the plates never pile up on one bed.
+        repeat(2) { StudioSession.open("project.3mf", project, project = false, plate = 2); StudioSession.takePending() }
+        assertEquals(listOf(listOf("one"), listOf("two")), s.scene.plates.map { p -> p.objects.map { it.name } })
+        assertEquals(1, s.scene.current)
+        StudioSession.open("cube.stl", stl); StudioSession.takePending() // a model joins the plate being edited
+        assertEquals(listOf("two", "cube"), s.scene.objects.map { it.name })
     }
 
     @Test fun pickedFilesAreAddedAndFailuresReported() = runBlocking {

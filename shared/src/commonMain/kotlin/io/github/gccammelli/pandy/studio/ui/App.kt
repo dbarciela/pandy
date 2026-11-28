@@ -22,7 +22,6 @@ import io.github.gccammelli.pandy.printerPreset
 import io.github.gccammelli.pandy.studio.LocalPlatform
 import io.github.gccammelli.pandy.studio.Platform
 import io.github.gccammelli.pandy.studio.studio.Studio
-import io.github.gccammelli.pandy.studio.studio.requirePlainEditorModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,7 +51,7 @@ object StudioSession {
     var studio by mutableStateOf<Studio?>(null); private set
     /** Models another app handed to Pandy, waiting for the slicer's profiles (or the slicer itself). */
     val pending = mutableStateListOf<Pair<String, ByteArray>>()
-    /** The plate to take from a pending project, by file name (plate 1 otherwise). */
+    /** The plate to open a pending project on, by file name (plate 1 otherwise). */
     private val pendingPlates = mutableMapOf<String, Int>()
     /** The sliced plate the print sheet is showing. */
     var print by mutableStateOf<StudioPrint?>(null)
@@ -68,7 +67,8 @@ object StudioSession {
 
     /**
      * A file opened with Pandy. A model goes to Studio's plate; a 3MF project (plates, profiles: what the editor can't
-     * keep) goes to the print sheet MakerWorld models use. False for anything else.
+     * keep) goes to the print sheet MakerWorld models use, unless [project] is false: the print sheet's "Open in Studio"
+     * opens all its plates in the editor, on plate [plate]. False for anything else.
      */
     fun open(name: String, bytes: ByteArray, project: Boolean = isProject(name, bytes), plate: Int = 1): Boolean {
         val lower = name.lowercase()
@@ -86,15 +86,20 @@ object StudioSession {
     }
 
     /** Whether a file is a 3MF project rather than a plain model. Unpacks the file: call it off the main thread for files from other apps. */
-    fun isProject(name: String, bytes: ByteArray) = name.lowercase().endsWith(".3mf") && runCatching { requirePlainEditorModel(bytes) }.isFailure
+    fun isProject(name: String, bytes: ByteArray) = Studio.isProject(name, bytes)
 
     /** Puts the waiting files on the plate, once the profiles are loaded. */
     fun takePending() {
         val s = studio?.takeIf { it.library != null } ?: return
         if (pending.isEmpty()) return
         val files = pending.toList(); pending.clear()
-        files.forEach { (name, bytes) -> runCatching { s.addFile(name, bytes, pendingPlates.remove(name) ?: 1) }.onFailure { notice = "Couldn't open $name: ${it.message ?: it}" } }
-        if (s.scene.objects.isNotEmpty() && nav.stack.none { it == StudioScreen.Plate }) { nav.stack.clear(); nav.stack += listOf(StudioScreen.Home, StudioScreen.Plate) }
+        files.forEach { (name, bytes) ->
+            val plate = pendingPlates.remove(name) ?: 1
+            // A project replaces what is in the editor; a model joins the plate being edited.
+            runCatching { if (Studio.isProject(name, bytes)) s.openProject(bytes, plate) else s.addFile(name, bytes) }
+                .onFailure { notice = "Couldn't open $name: ${it.message ?: it}" }
+        }
+        if (s.scene.allObjects.isNotEmpty() && nav.stack.none { it == StudioScreen.Plate }) { nav.stack.clear(); nav.stack += listOf(StudioScreen.Home, StudioScreen.Plate) }
     }
 
     /** Back inside the tab; false at its first screen. */

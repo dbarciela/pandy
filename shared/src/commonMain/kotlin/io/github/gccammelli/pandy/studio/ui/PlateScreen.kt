@@ -93,6 +93,7 @@ fun PlateScreen(studio: Studio, nav: StudioNav) {
             val out = scene.outside()
             if (out.isNotEmpty() && scene.mode == ViewMode.PREPARE) Banner("${out.size} object${if (out.size > 1) "s are" else " is"} outside the printable area", C.Red, Modifier.align(Alignment.TopCenter))
             if (scene.mode == ViewMode.PREVIEW && scene.preview != null) LayerRail(studio, Modifier.align(Alignment.CenterEnd))
+            PlateStrip(studio, Modifier.align(Alignment.BottomStart))
             StudioSession.notice?.let { Banner(it, C.Red, Modifier.align(Alignment.TopCenter)) { StudioSession.notice = null } }
             when (state) {
                 is SliceState.Running -> SlicingCard(state, Modifier.align(Alignment.Center)) { studio.cancel() }
@@ -163,15 +164,55 @@ private fun ToolButton(icon: ImageVector, label: String, tint: Color = C.Text, e
         Gap(4.dp); T(label, 11.sp, if (enabled) C.Sub else C.Faint, maxLines = 1)
     }
 
+/** The project's plates, as Bambu Studio lines them up beside the bed: one to edit and slice at a time. */
+@Composable
+private fun PlateStrip(studio: Studio, modifier: Modifier) {
+    val scene = studio.scene
+    Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        scene.plates.forEachIndexed { i, _ -> Chip(null, "Plate ${i + 1}", i == scene.current) { studio.selectPlate(i) } }
+        Chip(Icons.Default.Add, "Plate") { studio.addPlate() }
+    }
+}
+
 @Composable
 private fun PlatePanel(studio: Studio, nav: StudioNav, onAdd: () -> Unit) {
+    val scene = studio.scene
+    var confirmDelete by remember { mutableStateOf(false) }
     Column(Modifier.padding(top = 10.dp, bottom = 6.dp)) {
+        if (scene.plates.size > 1) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            T("Plate ${scene.current + 1} of ${scene.plates.size}", 15.sp, weight = FontWeight.Medium)
+            val name = scene.plates[scene.current].name
+            T(if (name.isNotBlank()) "  ·  $name" else "", 14.sp, C.Sub, modifier = Modifier.weight(1f), maxLines = 1)
+            Icon(Icons.Default.Delete, "Delete plate", Modifier.size(22.dp).clickable {
+                if (scene.objects.isEmpty()) studio.removePlate(scene.current) else confirmDelete = true
+            }, tint = C.Red)
+        }
         QuickSettings(studio, nav)
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
             ToolButton(Icons.Default.Add, "Add", C.Accent, onClick = onAdd)
             ToolButton(Icons.Default.GridView, "Arrange", enabled = studio.scene.objects.isNotEmpty()) { studio.scene.arrange(); studio.invalidate() }
             ToolButton(Icons.Default.Tune, "Settings") { nav.go(StudioScreen.Settings()) }
             ToolButton(Icons.Default.DeleteSweep, "Clear", C.Red, enabled = studio.scene.objects.isNotEmpty()) { studio.scene.objects.clear(); studio.scene.selected = null; studio.invalidate() }
+        }
+    }
+    if (confirmDelete) Sheet({ confirmDelete = false }, "Delete plate ${scene.current + 1}?", confirm = "Delete", onConfirm = {
+        confirmDelete = false; studio.removePlate(scene.current)
+    }) {
+        T("Its ${scene.objects.size} object${if (scene.objects.size == 1) "" else "s"} go${if (scene.objects.size == 1) "es" else ""} with it.", 15.sp, C.Sub)
+    }
+}
+
+@Composable
+private fun MovePlateSheet(studio: Studio, o: PlateObject, onDismiss: () -> Unit) = Sheet(onDismiss, "Move to plate", confirm = null) {
+    val scene = studio.scene
+    val targets = scene.plates.mapIndexedNotNull { i, plate ->
+        if (i == scene.current) null else Triple(i, "Plate ${i + 1}", plate.name.ifBlank { "${plate.objects.size} object${if (plate.objects.size == 1) "" else "s"}" })
+    } + Triple(scene.plates.size, "New plate", "")
+    targets.forEach { (target, title, detail) ->
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { studio.moveToPlate(o.id, target); onDismiss() }.padding(vertical = 14.dp, horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            T(title, 16.sp); if (detail.isNotEmpty()) T("  ·  $detail", 14.sp, C.Sub, modifier = Modifier.weight(1f), maxLines = 1)
         }
     }
 }
@@ -197,13 +238,18 @@ private fun QuickSettings(studio: Studio, nav: StudioNav) {
 @Composable
 private fun ObjectPanel(studio: Studio, o: PlateObject) {
     val scene = studio.scene
+    var moving by remember { mutableStateOf(false) }
     fun changed() { scene.touch(); studio.invalidate() }
     Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            T(o.name, 16.sp, weight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1)
-            val s = o.worldBounds().size
-            T("${s.x.fmt()} × ${s.y.fmt()} × ${s.z.fmt()} mm", 13.sp, C.Sub)
+            Column(Modifier.weight(1f)) {
+                T(o.name, 16.sp, weight = FontWeight.Medium, maxLines = 1)
+                val s = o.worldBounds().size
+                T("${s.x.fmt()} × ${s.y.fmt()} × ${s.z.fmt()} mm", 13.sp, C.Sub)
+            }
             Spacer(Modifier.width(8.dp))
+            Chip(Icons.Default.SwapHoriz, "Plate ${scene.current + 1}") { moving = true }
+            Spacer(Modifier.width(10.dp))
             Icon(Icons.Default.Close, "Deselect", Modifier.size(22.dp).clickable { scene.selected = null; scene.touch() }, tint = C.Sub)
         }
         Gap(8.dp)
@@ -223,6 +269,7 @@ private fun ObjectPanel(studio: Studio, o: PlateObject) {
             ToolButton(Icons.Default.Delete, "Delete", C.Red) { scene.remove(o.id); studio.invalidate() }
         }
     }
+    if (moving) MovePlateSheet(studio, o) { moving = false }
 }
 
 fun Float.fmt(d: Int = 1): String { val p = listOf(1f, 10f, 100f)[d.coerceIn(0, 2)]; val v = kotlin.math.round(this * p) / p; return if (d == 0) v.toInt().toString() else v.toString() }

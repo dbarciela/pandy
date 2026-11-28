@@ -122,27 +122,102 @@ class StudioLogicTest {
         assertNull(s.scene.bed.plate); assertTrue(s.scene.bed.exclude.isEmpty())
     }
 
-    @Test fun aProjectOpensTheObjectsOfOnePlateCentredOnTheBed() {
-        // Two plates side by side in the build, as Bambu Studio lays them out; plate 2 holds two objects.
+    /** Two plates side by side in the build, as Bambu Studio lays them out: plate 1 holds "one", plate 2 "two" and "three". */
+    private fun twoPlateProject(): ByteArray {
         val cube = Shapes.box(10f, 10f, 10f)
         val model = ThreeMf.writePlain(listOf(
             SceneObject("one", cube, Mat4.translation(100f, 100f, 0f)),
             SceneObject("two", cube, Mat4.translation(400f, 100f, 0f)),
             SceneObject("three", cube, Mat4.translation(440f, 100f, 0f))))
-        val plates = """<config><plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/></model_instance></plate>
-            <plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="2"/></model_instance>
-            <model_instance><metadata key="object_id" value="3"/></model_instance></plate></config>"""
-        val project = Zip.write(Zip.read(model).toList() + listOf("Metadata/model_settings.config" to plates.encodeToByteArray(),
+        val plates = """<config><plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value="Gears &amp; pins"/><model_instance><metadata key="object_id" value="2"/></model_instance>
+            <model_instance><metadata key="object_id" value="3"/></model_instance></plate>
+            <plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/></model_instance></plate></config>"""
+        return Zip.write(Zip.read(model).toList() + listOf("Metadata/model_settings.config" to plates.encodeToByteArray(),
             "Metadata/project_settings.config" to "{}".encodeToByteArray()), true)
+    }
+
+    @Test fun aProjectOpensAllItsPlatesEachCentredOnTheBed() {
+        val project = twoPlateProject()
+        assertEquals(listOf(1 to "", 2 to "Gears & pins"), projectPlates(project)!!.map { it.id to it.name }) // in plate order, names unescaped
         assertEquals(setOf("2" to 0, "3" to 0), projectPlateObjects(project, 2)); assertEquals(emptySet(), projectPlateObjects(project, 5))
-        assertNull(projectPlateObjects(model, 1)) // a plain model names no plates
+        assertNull(projectPlateObjects(ThreeMf.writePlain(emptyList()), 1)) // a plain model names no plates
         val s = loaded()
-        s.addFile("project.3mf", project, plate = 2)
-        assertEquals(listOf("two", "three"), s.scene.objects.map { it.name })
-        val all = s.scene.objects.map { it.worldBounds() }.reduce { a, b -> a.union(b) }
-        assertEquals(s.scene.bed.centerX, all.center.x, 0.01f); assertEquals(s.scene.bed.centerY, all.center.y, 0.01f)
+        s.addSample("old", Shapes.box(10f, 10f, 10f))
+        s.state = SliceState.Failed("old")
+        s.openProject(project, plate = 2)
+        assertEquals(listOf(listOf("one"), listOf("two", "three")), s.scene.plates.map { p -> p.objects.map { it.name } }) // what was there is replaced
+        assertEquals(1, s.scene.current); assertEquals("Gears & pins", s.scene.plates[1].name)
+        assertEquals(listOf("two", "three"), s.scene.objects.map { it.name }); assertNull(s.scene.selected); assertEquals(SliceState.Idle, s.state)
+        s.scene.plates.forEach { p ->
+            val all = p.objects.map { it.worldBounds() }.reduce { a, b -> a.union(b) }
+            assertEquals(s.scene.bed.centerX, all.center.x, 0.01f); assertEquals(s.scene.bed.centerY, all.center.y, 0.01f)
+        }
         assertEquals(40f, s.scene.objects[1].x - s.scene.objects[0].x, 0.01f) // the plate's own layout is kept
-        assertFailsWith<IllegalArgumentException> { s.addFile("project.3mf", project, plate = 5) }
+        assertEquals(listOf("two", "three"), s.job()!!.let { ThreeMf.read(it.model3mf).map { o -> o.name } }) // only the plate being edited is sliced
+        s.openProject(project, plate = 5) // no such plate: the first
+        assertEquals(2, s.scene.plates.size); assertEquals(0, s.scene.current)
+        assertFailsWith<IllegalArgumentException> { s.openProject(Zip.write(listOf("3D/3dmodel.model" to "<model/>".encodeToByteArray(), "Metadata/project_settings.config" to "{}".encodeToByteArray()))) }
+        assertEquals(2, s.scene.plates.size) // a project that can't be read leaves the editor as it was
+    }
+
+    @Test fun anAddedProjectBringsItsPlatesAfterTheOthers() {
+        val s = loaded()
+        s.addFile("project.3mf", twoPlateProject()) // the empty plate takes the first
+        assertEquals(listOf(listOf("one"), listOf("two", "three")), s.scene.plates.map { p -> p.objects.map { it.name } }); assertEquals(0, s.scene.current)
+        s.selectPlate(1)
+        s.addFile("project.3mf", twoPlateProject())
+        assertEquals(4, s.scene.plates.size); assertEquals(2, s.scene.current); assertEquals(listOf("one"), s.scene.objects.map { it.name })
+        assertEquals(listOf("", "Gears & pins", "", "Gears & pins"), s.scene.plates.map { it.name })
+        assertEquals(6, s.scene.allObjects.map { it.id }.distinct().size)
+        s.addPlate(); s.addPlate(); s.selectPlate(4) // an empty plate before another: the project's plates go after the last
+        s.addFile("project.3mf", twoPlateProject())
+        assertEquals(listOf(1, 2, 1, 2, 0, 0, 1, 2), s.scene.plates.map { it.objects.size }); assertEquals(6, s.scene.current)
+    }
+
+    @Test fun platesAreAddedSwitchedRemovedAndObjectsMovedBetweenThem() {
+        val s = loaded()
+        s.addSample("a", Shapes.box(10f, 10f, 10f)); s.addSample("b", Shapes.box(10f, 10f, 10f))
+        val a = s.scene.objects.first { it.name == "a" }
+        s.state = SliceState.Failed("old"); s.scene.mode = ViewMode.PREVIEW
+        s.moveToPlate(a.id, 1) // past the last plate: a new one
+        assertEquals(2, s.scene.plates.size); assertEquals(listOf("b"), s.scene.objects.map { it.name }); assertEquals(listOf(a), s.scene.plates[1].objects)
+        assertEquals(SliceState.Idle, s.state); assertEquals(ViewMode.PREPARE, s.scene.mode)
+        val x = a.x
+        s.selectPlate(1); assertEquals(listOf(a), s.scene.objects.toList()); assertEquals(x, a.x) // it keeps its place on the bed
+        s.scene.selected = a.id
+        s.moveToPlate(a.id, 1); assertEquals(listOf(a), s.scene.objects.toList()) // already there
+        s.moveToPlate(a.id, 0); assertTrue(s.scene.objects.isEmpty()); assertNull(s.scene.selected)
+        s.moveToPlate(a.id, 9); assertEquals(2, s.scene.plates.size) // not on this plate: no new plate either
+        assertFailsWith<IllegalArgumentException> { s.moveToPlate(a.id, -1) }
+        s.addPlate(); assertEquals(3, s.scene.plates.size); assertEquals(2, s.scene.current)
+        s.removePlate(1); assertEquals(1, s.scene.current) // the plate being edited moves down with the others
+        s.removePlate(1); assertEquals(0, s.scene.current)
+        s.scene.selected = a.id
+        s.removePlate(0) // the last plate is emptied, not removed
+        assertEquals(1, s.scene.plates.size); assertTrue(s.scene.objects.isEmpty()); assertNull(s.scene.selected)
+        assertFailsWith<IllegalArgumentException> { s.selectPlate(3) }
+        assertFailsWith<IllegalArgumentException> { s.scene.removePlate(3) }
+        assertFailsWith<IllegalArgumentException> { s.scene.replacePlates(emptyList()) }
+    }
+
+    @Test fun removingAPlateBeforeTheOneBeingEditedKeepsEditingIt() {
+        val scene = Scene()
+        scene.addPlate("b"); scene.addPlate("c"); scene.selectPlate(2)
+        val kept = PlateObject(scene.newId(), "kept", Shapes.box(1f, 1f, 1f)); scene.add(kept)
+        scene.removePlate(0); assertEquals("c", scene.plates[scene.current].name)
+        assertEquals(kept.id, scene.selected) // removing another plate keeps the selection
+        scene.removePlate(0); assertEquals("c", scene.plates[scene.current].name)
+        scene.selectPlate(0); assertEquals(0, scene.current)
+    }
+
+    @Test fun filamentChangesReachObjectsOnEveryPlate() {
+        val s = loaded()
+        s.addSample("a", Shapes.box(10f, 10f, 10f))
+        s.setFilament(1, s.filamentChoices.first())
+        s.scene.objects.single().filament = 1
+        s.moveToPlate(s.scene.objects.single().id, 1)
+        s.removeFilament(1)
+        assertEquals(0, s.scene.plates[1].objects.single().filament)
     }
 
     @Test fun anObjectWithInstancesOnTwoPlatesOpensOnlyThisPlatesInstance() {
