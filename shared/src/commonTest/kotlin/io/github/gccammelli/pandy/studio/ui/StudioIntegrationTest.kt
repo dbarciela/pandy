@@ -274,6 +274,36 @@ class StudioIntegrationTest {
         assertNull(studioMapping(plate(mapOf("type" to spool.type, "color" to "#FFFFFF")), p))
     }
 
+    @Test fun aChosenSpoolReplacesTheMatchedOneWhileItIsLoaded() {
+        val p = printer()
+        val spools = p.loadedSpools()
+        val (_, spool) = spools.first()
+        val print = plate(filament(1, spool.type, hex(spool.color)), filament(2, spool.type, hex(spool.color)))
+        val auto = studioTrays(print, p)
+        val (other, held) = spools.first { it.first != auto[1] }
+        val pick = PickedSpool(other, held.type, held.color)
+        assertEquals(listOf(auto[0], other), studioTrays(print, p, mapOf(1 to pick)))
+        assertEquals(listOf(auto[0], other), studioMapping(print, p, mapOf(1 to pick)))
+        // A spool of another type can be chosen, and one for a filament no spool matches.
+        val missing = plate(filament(1, "PA-CF", "#000000"))
+        assertNull(studioMapping(missing, p))
+        assertEquals(listOf(other), studioMapping(missing, p, mapOf(0 to pick)))
+        // A tray that isn't loaded (any more), or that holds another spool now, is not printed from: the match comes back.
+        val unloaded = (0..255).first { t -> spools.none { it.first == t } }
+        assertEquals(auto, studioTrays(print, p, mapOf(1 to pick.copy(tray = unloaded))))
+        assertEquals(auto, studioTrays(print, p, mapOf(1 to pick.copy(color = held.color xor 0xFFFFFF))))
+        assertEquals(auto, studioTrays(print, p, mapOf(1 to pick.copy(type = held.type + "-CF"))))
+    }
+
+    @Test fun anAmsSpoolIsMatchedBeforeTheExternalOne() {
+        val p = printer()
+        val (_, ext) = p.loadedSpools().first { it.first == 254 }
+        assertTrue(p.loadedSpools().any { it.first < 254 && it.second.type == ext.type })
+        // The external spool's own colour: still the AMS, which is what the printer feeds from by itself.
+        assertTrue(studioTrays(plate(filament(1, ext.type, hex(ext.color))), p).single() < 254)
+        assertEquals(listOf(254), studioTrays(plate(filament(1, ext.type, hex(ext.color))), p, mapOf(0 to PickedSpool(254, ext.type, ext.color))))
+    }
+
     @Test fun traysAreNamedAsOnThePrinter() {
         assertEquals(listOf("AMS A1", "AMS A4", "AMS B1", "AMS D4", "AMS HT A", "AMS HT B", "External spool", "External spool 2", "No matching filament loaded"),
             listOf(0, 3, 4, 15, 128, 129, 254, 255, -1).map(::trayLabel))
