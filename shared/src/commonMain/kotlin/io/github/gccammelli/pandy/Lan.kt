@@ -332,7 +332,13 @@ fun lanEntities(c: LanConfig, r: JsonObject, online: Boolean, job: LanJob? = nul
         if (job.pick != null) add("image", "pick_image", job.key, uid = "pick_image")
         // Always there with a job, blank without a view from above, so a later job can't keep the previous one's.
         add("image", "top_image", if (job.top != null) job.key else "", uid = "top_image")
-        add("sensor", "printable_objects", job.objects.size, buildJsonObject { putJsonObject("objects") { job.objects.forEach { (k, v) -> put("$k", v) } } })
+        add("sensor", "printable_objects", job.objects.size, buildJsonObject {
+            putJsonObject("objects") { job.objects.forEach { (k, v) -> put("$k", v) } }
+            job.weightGrams?.let { put("weight_g", it) }
+            job.lengthMeters?.let { put("length_m", it) }
+        })
+        job.weightGrams?.let { add("sensor", "print_weight", it) }
+        job.lengthMeters?.let { add("sensor", "print_length", it) }
     }
     val skipped = (p["s_obj"] as? JsonArray).orEmpty()
     add("sensor", "skipped_objects", skipped.size, buildJsonObject { put("objects", JsonArray(skipped)) })
@@ -423,8 +429,18 @@ private fun trayAttrs(t: JsonObject, name: String, active: Boolean, slot: Int) =
 /** Looks for a job's 3MF before giving up until the job changes. */
 internal const val JOB_LOOKUPS = 3
 
-/** The running job's pictures: [cover] the plate as Bambu Studio draws it, [pick] its parts painted by id, [top] the plate seen from above, framed as [pick]. */
-class LanJob(val key: String, val cover: ByteArray?, val pick: ByteArray?, val objects: Map<Int, String>, val top: ByteArray? = null)
+/** The running job's pictures and slice metadata: [cover] the plate as Bambu Studio draws it, [pick] its parts painted by id, [top] the plate seen from above. */
+class LanJob(
+    val key: String,
+    val cover: ByteArray?,
+    val pick: ByteArray?,
+    val objects: Map<Int, String>,
+    val top: ByteArray? = null,
+    val weightGrams: Double? = null,
+    val lengthMeters: Double? = null,
+    val path: String? = null,
+    val size: Long = 0L,
+)
 
 data class LanRow(val device: String, val domain: String, val key: String, val uid: String, val id: String, val deviceModel: String = "", val trayAmsId: Int? = null)
 
@@ -549,10 +565,32 @@ class DirectPrinter(
 
     private val storage by lazy { storageFactory(config) }
     private var job: LanJob? = null
+    private var meshLoadedKey: String? = null
+    private var cachedMesh: PreviewMesh? = null
+    val currentMesh: PreviewMesh? get() = cachedMesh?.takeIf { job?.key == meshLoadedKey }
+    val jobMeshUnavailable: Boolean get() = job != null && job?.key == meshLoadedKey && cachedMesh == null
     private var jobLoading: String? = null
     private var jobMissAt = 0L
     private var jobMisses = 0
     private var jobState: String? = null
+
+    /** Lazily reads and parses the active job's 3D preview geometry off the main thread, caching hits and misses. */
+    suspend fun loadJobMesh(plate: Int?): PreviewMesh? {
+        val j = job ?: return null
+        if (j.key == meshLoadedKey) return cachedMesh
+        val p = j.path
+        if (p == null || j.size <= 0L || j.size > MAX_PREVIEW_3MF_BYTES) {
+            meshLoadedKey = j.key
+            cachedMesh = null
+            return null
+        }
+        val parsed = kotlinx.coroutines.withContext(Dispatchers.Default) {
+            runCatching { readPreviewMesh(j.size, plate) { o, l -> storage.read(p, o, l) } }.getOrNull()
+        }
+        meshLoadedKey = j.key
+        cachedMesh = parsed
+        return parsed
+    }
 
     /** When the job changes, finds its 3MF on the printer (as the integration does) and reads its picture and parts. */
     private fun checkJob() {
@@ -572,16 +610,25 @@ class DirectPrinter(
         jobLoading = key
         scope.launch {
             val found = runCatching { findJobFile(task, gcode) }.getOrNull()
-            val plate = Regex("""plate_(\d+)\.gcode""").find(gcode)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val plate = Regex("""plate_(\d+)\.gcode""").find(gcode)?.groupValues?.get(1)?.toIntOrNull()
+            val imgPlate = plate ?: 1
             val result = if (found == null) LanJob(key, null, null, emptyMap()) else {
                 val (path, size) = found
                 suspend fun entry(vararg names: String) = runCatching {
                     zipEntry(size, names.map { Regex(it, RegexOption.IGNORE_CASE) }) { o, l -> storage.read(path, o, l) }?.second
                 }.getOrNull()
-                LanJob(key, entry(".*Metadata/plate_$plate\\.png", "Metadata/plate_$plate\\.png", ".*Metadata/plate_\\d+\\.png", "Metadata/.*\\.png"),
-                    entry(".*Metadata/pick_$plate\\.png", "Metadata/pick_$plate\\.png"),
-                    entry(".*Metadata/slice_info\\.config", "Metadata/slice_info\\.config")?.decodeToString()?.let { sliceObjects(it, plate) }.orEmpty(),
-                    entry(".*Metadata/top_$plate\\.png", "Metadata/top_$plate\\.png"))
+                val plateInfo = entry(".*Metadata/slice_info\\.config", "Metadata/slice_info\\.config")?.decodeToString()?.let { slicePlateInfo(it, plate) }
+                LanJob(
+                    key,
+                    entry(".*Metadata/plate_$imgPlate\\.png", "Metadata/plate_$imgPlate\\.png", ".*Metadata/plate_\\d+\\.png", "Metadata/.*\\.png"),
+                    entry(".*Metadata/pick_$imgPlate\\.png", "Metadata/pick_$imgPlate\\.png"),
+                    plateInfo?.objects.orEmpty(),
+                    entry(".*Metadata/top_$imgPlate\\.png", "Metadata/top_$imgPlate\\.png"),
+                    plateInfo?.weightGrams,
+                    plateInfo?.lengthMeters,
+                    path,
+                    size,
+                )
             }
             if (jobLoading != key) return@launch // a newer job is being looked for; this result is stale
             job = result

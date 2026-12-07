@@ -53,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -747,14 +748,15 @@ private fun PreviewView(p: Printer, project: Project, plate: Int, auto: List<Int
     val image = remember(project, plate) { project.plates.firstOrNull { it.index == plate }?.picture?.let { decodeImage(it, 700) } }
     Column(Modifier.fillMaxSize().background(C.Bg)) {
     PrepareHeader("3D Preview", back)
-    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(14.dp)) {
+    var interacting3d by remember { mutableStateOf(false) }
+    Column(Modifier.weight(1f).verticalScroll(rememberScrollState(), enabled = !interacting3d).padding(14.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             T("Show the plate", 16.sp, C.Sub, modifier = Modifier.weight(1f))
             Toggle(showPlate, onChange = { showPlate = it })
         }
         Card(radius = 16.dp, padding = androidx.compose.foundation.layout.PaddingValues(12.dp)) {
             Box(Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(12.dp)).background(C.Fill), contentAlignment = Alignment.Center) {
-                mesh?.let { PreviewMeshCanvas(it, displayColors, showPlate) } ?: if (showPlate && image != null) Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                mesh?.let { PreviewMeshCanvas(it, displayColors, showPlate, onInteracting = { interacting3d = it }) } ?: if (showPlate && image != null) Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 else T("3D preview unavailable", 24.sp, C.Faint, FontWeight.Bold)
             }
             if (project.filaments.isEmpty()) {
@@ -807,7 +809,12 @@ private fun PreviewColorsSheet(project: Project, p: Printer, current: List<Long>
 }
 
 @Composable
-private fun PreviewMeshCanvas(mesh: PreviewMesh, colors: List<Long>, showPlate: Boolean) {
+internal fun PreviewMeshCanvas(
+    mesh: PreviewMesh,
+    colors: List<Long>,
+    showPlate: Boolean,
+    onInteracting: (Boolean) -> Unit = {},
+) {
     var yaw by remember(mesh) { mutableFloatStateOf(-0.55f) }
     var pitch by remember(mesh) { mutableFloatStateOf(0.65f) }
     var zoom by remember(mesh) { mutableFloatStateOf(1f) }
@@ -818,13 +825,25 @@ private fun PreviewMeshCanvas(mesh: PreviewMesh, colors: List<Long>, showPlate: 
     val maxY = remember(mesh) { vertices.fold(-Float.MAX_VALUE) { m, v -> maxOf(m, v.y) } }
     val minZ = remember(mesh) { vertices.fold(Float.MAX_VALUE) { m, v -> minOf(m, v.z) } }
     val maxZ = remember(mesh) { vertices.fold(-Float.MAX_VALUE) { m, v -> maxOf(m, v.z) } }
-    Box(Modifier.fillMaxSize().pointerInput(mesh) {
-        detectTransformGestures { _, pan, gestureZoom, _ ->
-            yaw += pan.x * 0.01f
-            pitch = (pitch - pan.y * 0.01f).coerceIn(-1.35f, 1.35f)
-            zoom = (zoom * gestureZoom).coerceIn(.65f, 3f)
-        }
-    }) {
+    DisposableEffect(mesh) { onDispose { onInteracting(false) } }
+    Box(
+        Modifier.fillMaxSize()
+            .pointerInput(mesh) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        onInteracting(event.changes.any { it.pressed })
+                    }
+                }
+            }
+            .pointerInput(mesh) {
+                detectTransformGestures { _, pan, gestureZoom, _ ->
+                    yaw += pan.x * 0.01f
+                    pitch = (pitch - pan.y * 0.01f).coerceIn(-1.35f, 1.35f)
+                    zoom = (zoom * gestureZoom).coerceIn(.65f, 3f)
+                }
+            }
+    ) {
         Canvas(Modifier.fillMaxSize()) {
             if (showPlate) drawRect(C.Track, topLeft = Offset(size.width * .08f, size.height * .78f), size = Size(size.width * .84f, size.height * .03f))
             val cx = (minX + maxX) / 2f; val cy = (minY + maxY) / 2f; val cz = (minZ + maxZ) / 2f
