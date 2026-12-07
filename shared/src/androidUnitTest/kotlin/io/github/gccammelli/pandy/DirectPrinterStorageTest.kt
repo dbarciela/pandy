@@ -243,4 +243,105 @@ class DirectPrinterStorageTest {
             assertTrue(printer.get("/api/bambu_lab/print_history").contains("a.3mf")) // the failure was not cached
         } finally { printer.stop() }
     }
+
+    private fun meshArchive(): ByteArray = ByteArrayOutputStream().also { out ->
+        ZipOutputStream(out).use { zip ->
+            val model = """
+                <model><resources><object id="1"><mesh>
+                  <vertices><vertex x="0" y="0" z="0"/><vertex x="20" y="0" z="0"/><vertex x="0" y="20" z="0"/><vertex x="0" y="0" z="20"/></vertices>
+                  <triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="1" v3="3"/></triangles>
+                </mesh></object></resources><build><item objectid="1"/></build></model>
+            """.trimIndent()
+            val slice = """<config><plate><metadata key="index" value="1"/><metadata key="weight" value="14.2"/><metadata key="length" value="4700"/><object identify_id="1" name="Bracket"/></plate></config>"""
+            for ((name, bytes) in mapOf("Metadata/plate_1.png" to byteArrayOf(7, 8), "Metadata/slice_info.config" to slice.toByteArray(), "3D/3dmodel.model" to model.toByteArray())) {
+                zip.putNextEntry(ZipEntry(name)); zip.write(bytes); zip.closeEntry()
+            }
+        }
+    }.toByteArray()
+
+    @Test fun loadJobMeshCachesHitsAndMissesAndChecksSizeBeforeReading() = runBlocking<Unit> {
+        // 1. Valid archive loads mesh lazily and caches the parsed mesh on repeat calls
+        val bytes = meshArchive()
+        var meshReads = 0
+        val storage = object : PrinterStorage {
+            override suspend fun list(dir: String) = if (dir == "/cache") listOf(FileEntry("bracket.3mf", bytes.size.toLong(), "2026-12-01T10:00", false)) else emptyList()
+            override suspend fun read(path: String, offset: Long, length: Int): ByteArray {
+                meshReads++
+                return bytes.copyOfRange(offset.toInt(), if (length < 0) bytes.size else (offset + length).toInt().coerceAtMost(bytes.size))
+            }
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val printer = DirectPrinter(LanConfig("192.0.2.1", "SN-MESH", "code", "X1C"), true, { runningLink("bracket") }, { storage })
+        try {
+            printer.printers()
+            withTimeout(3000) { while (runCatching { printer.bytes("/api/image_proxy/job") }.getOrNull() == null) delay(10) }
+            assertNull(printer.currentMesh)
+            val mesh = printer.loadJobMesh(1)
+            assertNotNull(mesh)
+            assertEquals(2, mesh.triangles.size)
+            assertEquals(mesh, printer.currentMesh)
+            assertFalse(printer.jobMeshUnavailable)
+            val readsAfterFirst = meshReads
+            assertEquals(mesh, printer.loadJobMesh(1))
+            assertEquals(readsAfterFirst, meshReads) // cached hit: no repeat FTPS reads
+        } finally { printer.stop() }
+
+        // 2. Sliced .gcode.3mf without 3dmodel.model caches the miss so repeat calls do not re-read
+        val noMeshBytes = archive()
+        var missReads = 0
+        val noMeshStorage = object : PrinterStorage {
+            override suspend fun list(dir: String) = if (dir == "/cache") listOf(FileEntry("sliced.gcode.3mf", noMeshBytes.size.toLong(), "2026-12-01T10:00", false)) else emptyList()
+            override suspend fun read(path: String, offset: Long, length: Int): ByteArray {
+                missReads++
+                return noMeshBytes.copyOfRange(offset.toInt(), if (length < 0) noMeshBytes.size else (offset + length).toInt().coerceAtMost(noMeshBytes.size))
+            }
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val missPrinter = DirectPrinter(LanConfig("192.0.2.1", "SN-MISS", "code", "X1C"), true, { runningLink("sliced") }, { noMeshStorage })
+        try {
+            missPrinter.printers()
+            withTimeout(3000) { while (runCatching { missPrinter.bytes("/api/image_proxy/job") }.getOrNull() == null) delay(10) }
+            assertNull(missPrinter.loadJobMesh(1))
+            assertTrue(missPrinter.jobMeshUnavailable)
+            val readsAfterMiss = missReads
+            assertNull(missPrinter.loadJobMesh(1))
+            assertEquals(readsAfterMiss, missReads) // cached miss: zero repeat FTPS reads
+        } finally { missPrinter.stop() }
+
+        // 3. Oversized (> 16 MiB) 3MF is rejected BEFORE reading a single byte
+        var oversizedReads = 0
+        val oversizedStorage = object : PrinterStorage {
+            override suspend fun list(dir: String) = if (dir == "/cache") listOf(FileEntry("huge.3mf", MAX_PREVIEW_3MF_BYTES + 1024, "2026-12-01T10:00", false)) else emptyList()
+            override suspend fun read(path: String, offset: Long, length: Int): ByteArray {
+                oversizedReads++
+                return ByteArray(0)
+            }
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val bigPrinter = DirectPrinter(LanConfig("192.0.2.1", "SN-BIG", "code", "X1C"), true, { runningLink("huge") }, { oversizedStorage })
+        try {
+            bigPrinter.printers()
+            withTimeout(3000) { while (!bigPrinter.printers().first().ids.containsKey("image.cover_image")) delay(10) }
+            val readsBeforeMesh = oversizedReads
+            assertNull(bigPrinter.loadJobMesh(1))
+            assertEquals(readsBeforeMesh, oversizedReads) // size check prevented any storage.read
+            assertTrue(bigPrinter.jobMeshUnavailable)
+        } finally { bigPrinter.stop() }
+
+        // 4. Before any job is loaded (job == null) and when job has no file on storage (path == null)
+        val emptyStorage = object : PrinterStorage {
+            override suspend fun list(dir: String) = emptyList<FileEntry>()
+            override suspend fun read(path: String, offset: Long, length: Int) = ByteArray(0)
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val noFilePrinter = DirectPrinter(LanConfig("192.0.2.1", "SN-EMPTY", "code", "X1C"), true, { runningLink("missing") }, { emptyStorage }, jobRetryMs = 5000)
+        try {
+            assertNull(noFilePrinter.loadJobMesh(1))
+            assertFalse(noFilePrinter.jobMeshUnavailable)
+            noFilePrinter.printers()
+            withTimeout(3000) { while (!noFilePrinter.printers().first().ids.containsKey("image.cover_image")) delay(10) }
+            assertNull(noFilePrinter.loadJobMesh(1))
+            assertTrue(noFilePrinter.jobMeshUnavailable)
+        } finally { noFilePrinter.stop() }
+    }
 }

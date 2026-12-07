@@ -47,6 +47,7 @@ object Repo {
     val connected get() = ha != null
     private var token: String? = null
     private var directBackend: DirectPrinter? = null
+    val directPrinter: DirectPrinter? get() = directBackend
     /** Home Assistant's token as an HTTP header, for players and downloads that fetch from it directly. */
     fun authHeaders(): Map<String, String> = token?.let { mapOf("Authorization" to "Bearer $it") }.orEmpty()
     val haUrl get() = store.settings.getString("ha_url")
@@ -278,6 +279,33 @@ object Repo {
 
     fun setFilamentPreset(serial: String, mapping: Map<String, Int>) {
         store.settings.putString("filament_preset_$serial", mapping.entries.joinToString(",") { "${it.key}:${it.value}" }.ifBlank { null })
+    }
+
+    private fun readSetting(key: String): String? = if (::store.isInitialized) store.settings.getString(key) else null
+    private fun writeSetting(key: String, value: String?) { if (::store.isInitialized) store.settings.putString(key, value) }
+
+    val filamentPricePerKg: Double?
+        get() = readSetting("filament_price_per_kg")?.toDoubleOrNull()?.takeIf { it > 0.0 }
+
+    fun setFilamentPricePerKg(price: Double?) {
+        writeSetting("filament_price_per_kg", price?.takeIf { it > 0.0 }?.toString())
+    }
+
+    val filamentCurrency: String
+        get() = readSetting("filament_currency")?.takeIf { it.isNotBlank() } ?: "€"
+
+    fun setFilamentCurrency(currency: String?) {
+        writeSetting("filament_currency", currency?.trim()?.ifBlank { null })
+    }
+
+    fun spoolPricePerKg(spool: Spool?): Double? {
+        val id = spool?.entityId?.takeIf { it.isNotBlank() }
+        val override = id?.let { readSetting("spool_price_$it")?.toDoubleOrNull()?.takeIf { p -> p > 0.0 } }
+        return override ?: filamentPricePerKg
+    }
+
+    fun setSpoolPricePerKg(entityId: String, price: Double?) {
+        writeSetting("spool_price_$entityId", price?.takeIf { it > 0.0 }?.toString())
     }
 
     // ---------- Live updates ----------

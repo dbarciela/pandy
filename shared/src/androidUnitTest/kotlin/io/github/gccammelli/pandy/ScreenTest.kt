@@ -4306,4 +4306,444 @@ class ScreenTest {
         compose.onNodeWithText("70°C").assertExists()
         compose.onNodeWithText("Stop drying").assertExists()
     }
+
+    private fun test3mfWithCube(includeModel: Boolean = true): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(out).use { z ->
+            val png = ByteArray(4) { 1 }
+            z.putNextEntry(java.util.zip.ZipEntry("Metadata/plate_1.png")); z.write(png); z.closeEntry()
+            val slice = """<config><plate><metadata key="index" value="1"/><metadata key="weight" value="24.5"/><metadata key="length" value="8100"/><object identify_id="1" name="Cube"/><object identify_id="2" name="Lid"/></plate></config>"""
+            z.putNextEntry(java.util.zip.ZipEntry("Metadata/slice_info.config")); z.write(slice.toByteArray()); z.closeEntry()
+            if (includeModel) {
+                val model = """
+                    <model><resources><object id="1"><mesh>
+                      <vertices>
+                        <vertex x="0" y="0" z="0"/><vertex x="40" y="0" z="0"/><vertex x="40" y="40" z="0"/><vertex x="0" y="40" z="0"/>
+                        <vertex x="0" y="0" z="40"/><vertex x="40" y="0" z="40"/><vertex x="40" y="40" z="40"/><vertex x="0" y="40" z="40"/>
+                      </vertices>
+                      <triangles>
+                        <triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="2" v3="3"/>
+                        <triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>
+                        <triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/>
+                        <triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/>
+                      </triangles>
+                    </mesh></object></resources><build><item objectid="1"/></build></model>
+                """.trimIndent()
+                z.putNextEntry(java.util.zip.ZipEntry("3D/3dmodel.model")); z.write(model.toByteArray()); z.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test fun jobDetails3dPreviewRespondsToOrbitAndPinchZoomInsideScrollableColumn() {
+        val archive = test3mfWithCube(includeModel = true)
+        val link = object : LanLink {
+            override suspend fun run(onConnected: () -> Unit, onMessage: (String) -> Unit) {
+                onConnected()
+                onMessage("""{"print":{"command":"push_status","subtask_name":"Benchy","gcode_file":"Metadata/plate_1.gcode","gcode_state":"RUNNING"}}""")
+                kotlinx.coroutines.awaitCancellation()
+            }
+            override fun publish(payload: String) = Unit
+            override fun close() = Unit
+        }
+        val storage = object : PrinterStorage {
+            override suspend fun list(dir: String) =
+                if (dir == "/cache") listOf(FileEntry("Benchy.3mf", archive.size.toLong(), "2026-12-01T10:00", false)) else emptyList()
+            override suspend fun read(path: String, offset: Long, length: Int): ByteArray =
+                archive.copyOfRange(offset.toInt(), if (length < 0) archive.size else (offset + length).toInt().coerceAtMost(archive.size))
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val direct = DirectPrinter(LanConfig("192.0.2.10", printer.serial, "code", "P1S"), true, { link }, { storage })
+        val directField = Repo::class.java.getDeclaredField("directBackend").apply { isAccessible = true }
+        val extrasField = Repo::class.java.getDeclaredField("extras").apply { isAccessible = true }
+        val origDirect = directField.get(Repo)
+        val origExtras = extrasField.get(Repo)
+        restorePrintSettings = {
+            direct.stop()
+            directField.set(Repo, origDirect)
+            extrasField.set(Repo, origExtras)
+        }
+        runBlocking {
+            direct.printers()
+            kotlinx.coroutines.withTimeout(3000) {
+                while (runCatching { direct.bytes("/api/image_proxy/job") }.getOrNull() == null) kotlinx.coroutines.delay(10)
+            }
+        }
+        directField.set(Repo, direct)
+        extrasField.set(Repo, direct)
+
+        val activeTrayId = printer.ams.first().second.first { it?.active == true }?.entityId ?: "sensor.demo_ams_1_tray_2"
+        val running = variant(set = arrayOf(
+            "sensor.print_status" to entity("running"),
+            "sensor.subtask_name" to entity("Benchy"),
+            "sensor.gcode_file" to entity("Metadata/plate_1.gcode"),
+            "sensor.print_progress" to entity("42"),
+            "sensor.remaining_time" to entity("35"),
+            activeTrayId to entity("Bambu PLA Basic", buildJsonObject {
+                put("type", "PLA"); put("name", "Bambu PLA Basic"); put("color", "#00AE42FF"); put("remain", 64); put("active", true)
+            }),
+        ))
+        // Different serial must NOT inherit another printer's cached mesh
+        val otherSerial = Printer(running.info.copy(serial = "OTHER-SERIAL"), emptyMap())
+        assertEquals(null, otherSerial.mesh)
+
+        compose.setContent { CompositionLocalProvider(LocalPlatform provides platform) { AppTheme { JobDetailsScreen(running) } } }
+        compose.waitForIdle()
+        compose.onNodeWithText("View 3D").performClick()
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithTag("job_details_3d_preview").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Drag to rotate · Pinch to zoom").assertExists()
+        compose.onNodeWithText("2D Photo").assertExists()
+
+        fun frame(): IntArray {
+            val view = compose.activity.window.decorView
+            val bmp = Bitmap.createBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bmp))
+            return IntArray(view.width * view.height).also { bmp.getPixels(it, 0, view.width, 0, 0, view.width, view.height) }
+        }
+        fun saveEvidence(name: String) {
+            System.getenv("PANDY_JOB_DETAILS_EVIDENCE")?.let { dir ->
+                val view = compose.activity.window.decorView
+                val bmp = Bitmap.createBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(bmp))
+                java.io.File(dir).apply { mkdirs() }.resolve(name).outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
+        }
+
+        val beforeOrbit = frame()
+        compose.onNodeWithTag("job_details_3d_preview").performTouchInput {
+            swipe(
+                androidx.compose.ui.geometry.Offset(width * 0.25f, height * 0.70f),
+                androidx.compose.ui.geometry.Offset(width * 0.80f, height * 0.20f),
+                300,
+            )
+        }
+        compose.waitForIdle()
+        val afterOrbit = frame()
+        org.junit.Assert.assertFalse("3D model pixels must change after orbit drag inside scrollable Column", beforeOrbit.contentEquals(afterOrbit))
+        // Touching/dragging the 3D preview must NOT toggle 3D back off
+        compose.onNodeWithText("2D Photo").assertExists()
+        saveEvidence("job-details-light.png")
+
+        compose.onNodeWithTag("job_details_3d_preview").performTouchInput {
+            pinch(
+                androidx.compose.ui.geometry.Offset(width * 0.20f, height * 0.5f),
+                androidx.compose.ui.geometry.Offset(width * 0.32f, height * 0.5f),
+                androidx.compose.ui.geometry.Offset(width * 0.80f, height * 0.5f),
+                androidx.compose.ui.geometry.Offset(width * 0.68f, height * 0.5f),
+                300,
+            )
+        }
+        compose.waitForIdle()
+        val afterPinch = frame()
+        org.junit.Assert.assertFalse("3D model pixels must change after pinch-to-zoom", afterOrbit.contentEquals(afterPinch))
+        ThemeMode.mode = "dark"
+        compose.waitForIdle()
+        saveEvidence("job-details-dark.png")
+        ThemeMode.mode = "light"
+        compose.waitForIdle()
+
+        // Toggling via the explicit pill switches cleanly back to 2D
+        compose.onNodeWithText("2D Photo").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("View 3D").assertExists()
+
+        // Re-opening JobDetailsScreen when direct.currentMesh is already cached opens straight into ready state
+        compose.onNodeWithText("View 3D").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("job_details_3d_preview").assertExists()
+    }
+
+    @Test fun jobDetailsShowsNo3dWithoutFtpsRelistingForSlicedGcode3mf() {
+        val archive = test3mfWithCube(includeModel = false)
+        val listCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val link = object : LanLink {
+            override suspend fun run(onConnected: () -> Unit, onMessage: (String) -> Unit) {
+                onConnected()
+                onMessage("""{"print":{"command":"push_status","subtask_name":"SlicedPart","gcode_file":"Metadata/plate_1.gcode","gcode_state":"RUNNING"}}""")
+                kotlinx.coroutines.awaitCancellation()
+            }
+            override fun publish(payload: String) = Unit
+            override fun close() = Unit
+        }
+        val storage = object : PrinterStorage {
+            override suspend fun list(dir: String): List<FileEntry> {
+                listCalls.incrementAndGet()
+                return if (dir == "/cache") listOf(FileEntry("SlicedPart.gcode.3mf", archive.size.toLong(), "2026-12-01T10:00", false)) else emptyList()
+            }
+            override suspend fun read(path: String, offset: Long, length: Int): ByteArray =
+                archive.copyOfRange(offset.toInt(), if (length < 0) archive.size else (offset + length).toInt().coerceAtMost(archive.size))
+            override suspend fun write(path: String, data: ByteArray, progress: (Float) -> Unit) = Unit
+        }
+        val direct = DirectPrinter(LanConfig("192.0.2.11", printer.serial, "code", "P1S"), true, { link }, { storage })
+        val directField = Repo::class.java.getDeclaredField("directBackend").apply { isAccessible = true }
+        val extrasField = Repo::class.java.getDeclaredField("extras").apply { isAccessible = true }
+        val origDirect = directField.get(Repo)
+        val origExtras = extrasField.get(Repo)
+        restorePrintSettings = {
+            direct.stop()
+            directField.set(Repo, origDirect)
+            extrasField.set(Repo, origExtras)
+        }
+        runBlocking {
+            direct.printers()
+            kotlinx.coroutines.withTimeout(3000) {
+                while (runCatching { direct.bytes("/api/image_proxy/job") }.getOrNull() == null) kotlinx.coroutines.delay(10)
+            }
+        }
+        directField.set(Repo, direct)
+        extrasField.set(Repo, direct)
+        val listsBeforeOpen = listCalls.get()
+
+        val running = variant(set = arrayOf(
+            "sensor.print_status" to entity("running"),
+            "sensor.subtask_name" to entity("SlicedPart"),
+            "sensor.gcode_file" to entity("Metadata/plate_1.gcode"),
+        ))
+        compose.setContent { CompositionLocalProvider(LocalPlatform provides platform) { AppTheme { JobDetailsScreen(running) } } }
+        compose.waitForIdle()
+        // Opening JobDetailsScreen in Direct LAN mode must NOT re-list / or /cache over FTPS
+        assertEquals(listsBeforeOpen, listCalls.get())
+
+        compose.onNodeWithText("View 3D").performClick()
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithText("No 3D").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("No 3D").assertExists()
+        compose.onNodeWithText("2D Photo").assertDoesNotExist()
+        assertEquals(listsBeforeOpen, listCalls.get())
+    }
+
+    @Test fun jobDetailsControlsShareCostSettingsAndHaCacheWorkCleanly() {
+        val archive = test3mfWithCube(includeModel = true)
+        val sliceXml = """<config><plate><metadata key="index" value="1"/><metadata key="weight" value="25.0"/><metadata key="length" value="8000"/><object identify_id="1" name="Part1"/><object identify_id="2" name="Part2"/></plate></config>"""
+        val demo = FakeHomeAssistant()
+        val haExtras = object : HaBackend by demo {
+            override suspend fun get(path: String): String = when {
+                path.contains("print_history") -> """{"files":[{"filename":"Benchy.3mf","path":"${printer.serial}/prints/cache/Benchy.3mf","size":${archive.size},"modified":"2026-12-01T10:00"}]}"""
+                path.endsWith(".slice_info.config") -> sliceXml
+                else -> demo.get(path)
+            }
+            override suspend fun bytes(path: String): ByteArray = if (path.endsWith(".3mf")) archive else demo.bytes(path)
+        }
+        val extrasField = Repo::class.java.getDeclaredField("extras").apply { isAccessible = true }
+        val origExtras = extrasField.get(Repo)
+        val origPrice = Repo.filamentPricePerKg
+        val origCurrency = Repo.filamentCurrency
+        restorePrintSettings = {
+            extrasField.set(Repo, origExtras)
+            Repo.setFilamentPricePerKg(origPrice)
+            Repo.setFilamentCurrency(origCurrency)
+            Nav.stack.clear()
+        }
+        extrasField.set(Repo, haExtras)
+        Repo.setFilamentPricePerKg(20.0)
+        Repo.setFilamentCurrency("€")
+
+        val running = variant(
+            remove = listOf("sensor.print_weight", "sensor.print_length"),
+            set = arrayOf(
+                "sensor.print_status" to entity("running"),
+                "sensor.subtask_name" to entity("Benchy"),
+                "sensor.gcode_file" to entity("Metadata/plate_1.gcode"),
+                "sensor.print_progress" to entity("50"),
+                "sensor.remaining_time" to entity("45"),
+                "sensor.current_layer" to entity("50"),
+                "sensor.total_layers" to entity("100"),
+                "select.printing_speed" to entity("standard"),
+                "sensor.printable_objects" to entity("2", buildJsonObject {
+                    putJsonObject("objects") { put("1", "Part1"); put("2", "Part2") }
+                }),
+            ),
+        )
+        val finished = variant(set = arrayOf(
+            "sensor.print_status" to entity("finish"),
+            "sensor.subtask_name" to entity("Benchy"),
+            "sensor.print_progress" to entity("100"),
+            "sensor.remaining_time" to entity("0"),
+            "sensor.print_weight" to entity("25.0"),
+        ))
+        val pausedNoMedia = variant(
+            remove = listOf("sensor.print_weight", "sensor.print_length", "image.cover_image", "image.image", "sensor.printable_objects", "sensor.stage"),
+            set = arrayOf(
+                "sensor.print_status" to entity("pause"),
+                "sensor.subtask_name" to entity("NoMediaPrint"),
+                "sensor.remaining_time" to entity("0"),
+                "sensor.demo_ams_1_tray_2" to entity("", buildJsonObject { put("type", "PLA"); put("name", ""); put("remain", -1); put("active", false) }),
+            ),
+        )
+        val finishedNoStage = variant(
+            remove = listOf("sensor.stage", "sensor.print_weight", "sensor.print_length"),
+            set = arrayOf(
+                "sensor.print_status" to entity("finish"),
+                "sensor.subtask_name" to entity("UnmatchedFinished"),
+                "sensor.print_progress" to entity("100"),
+                "sensor.remaining_time" to entity("0"),
+                "sensor.demo_ams_1_tray_2" to entity("", buildJsonObject { put("type", "PETG"); put("name", ""); put("remain", -1); put("active", true) }),
+            ),
+        )
+        val idle = variant(set = arrayOf("sensor.print_status" to entity("idle")))
+
+        val mode = androidx.compose.runtime.mutableStateOf("devices")
+        compose.setContent {
+            CompositionLocalProvider(LocalPlatform provides platform) {
+                AppTheme {
+                    when (mode.value) {
+                        "devices" -> DevicesTab(st, running)
+                        "devices_idle" -> DevicesTab(st, idle)
+                        "details" -> JobDetailsScreen(running)
+                        "paused" -> JobDetailsScreen(pausedNoMedia)
+                        "finished" -> JobDetailsScreen(finished)
+                        "finished_nostage" -> JobDetailsScreen(finishedNoStage)
+                        "settings" -> SettingsScreen()
+                        "filament" -> FilamentScreen(idle)
+                        "root" -> Root()
+                    }
+                }
+            }
+        }
+
+        // 1. PrintCard navigates to JobDetails when printing and History when idle
+        compose.waitForIdle()
+        System.getenv("PANDY_JOB_DETAILS_EVIDENCE")?.let { dir ->
+            val view = compose.activity.window.decorView
+            val bmp = Bitmap.createBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bmp))
+            java.io.File(dir).apply { mkdirs() }.resolve("devices-tab-print-card.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        compose.onNodeWithText("Benchy").performClick()
+        compose.waitForIdle()
+        assertEquals(Screen.JobDetails, Nav.stack.last())
+        Nav.stack.clear()
+
+        mode.value = "devices_idle"
+        compose.waitForIdle()
+        compose.onNodeWithText("Device Idle").performClick()
+        compose.waitForIdle()
+        assertEquals(Screen.History, Nav.stack.last())
+        Nav.stack.clear()
+
+        // 2. JobDetailsScreen (running): HA cache loads slice metrics + 3D mesh, contrast cycles, controls & share work
+        mode.value = "details"
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithText("12.5 g / 25.0 g").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("View 3D").performClick()
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithTag("job_details_3d_preview").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Contrast: Auto").performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Contrast: Light").performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Contrast: Dark").performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Contrast: Auto").assertExists()
+
+        // Speed selector + Pause + Stop dialog + Skip Parts + Share
+        compose.onNodeWithText("Sport\n124%").performScrollTo().performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Pause").performScrollTo().performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Stop").performScrollTo().performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Stop printing?").assertExists()
+        compose.onNodeWithText("Cancel").performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Stop").performScrollTo().performClick(); compose.waitForIdle()
+        compose.onAllNodesWithText("Stop").onLast().performClick(); compose.waitForIdle()
+        compose.onNodeWithText("Skip Parts").performScrollTo().performClick(); compose.waitForIdle()
+        assertEquals(Screen.Skip, Nav.stack.last())
+        Nav.stack.clear()
+
+        compose.onNodeWithContentDescription("Share").performClick()
+        compose.waitUntil(5000) { compose.waitForIdle(); shares.isNotEmpty() }
+        assertTrue(shares.last().contains("Benchy"))
+
+        // 2b. Paused state with no cover/no history match shows Resume + fallback message
+        mode.value = "paused"
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithText("Not specified in print file").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("3D preview not included in print file").assertExists()
+        compose.onNodeWithText("Paused").assertExists()
+        compose.onNodeWithText("Resume").performScrollTo().performClick(); compose.waitForIdle()
+
+        // 3. Finished JobDetailsScreen hides Speed/Pause/Stop and shows Share Print Summary
+        val sharesBefore = shares.size
+        mode.value = "finished"
+        compose.waitForIdle()
+        compose.onNodeWithText("Print Speed").assertDoesNotExist()
+        compose.onNodeWithText("Share Print Summary").performClick()
+        compose.waitUntil(5000) { compose.waitForIdle(); shares.size > sharesBefore }
+        assertTrue(shares.last().contains("Estimated Cost: ~0.5 €"))
+
+        mode.value = "finished_nostage"
+        compose.waitUntil(5000) {
+            compose.waitForIdle()
+            compose.onAllNodesWithText("Completed").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Completed").assertExists()
+
+        // 4. SettingsScreen default filament cost sheet (type text, save & clear)
+        mode.value = "settings"
+        compose.waitForIdle()
+        compose.onNodeWithText("Default filament cost").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Price per kg").performTextReplacement("25,5")
+        compose.onNodeWithText("Currency symbol (e.g. €, $, £)").performTextReplacement("$")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(25.5, Repo.filamentPricePerKg)
+        assertEquals("$", Repo.filamentCurrency)
+        compose.onNodeWithText("Default filament cost").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Clear default cost").performClick()
+        compose.waitForIdle()
+        assertEquals(null, Repo.filamentPricePerKg)
+
+        // 5. FilamentScreen per-spool price sheet (type text, save & clear)
+        mode.value = "filament"
+        compose.waitForIdle()
+        compose.onNodeWithText("A1").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Set filament price").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Price per kg ($)").performTextReplacement("29,5")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("A1").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("29.5 $/kg").assertExists()
+        compose.onNodeWithText("Set filament price").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Clear price").performClick()
+        compose.waitForIdle()
+
+        // 6. JobDetailsScreen loading state while HA history fetch is in flight + extras == null
+        val gate = kotlinx.coroutines.CompletableDeferred<String>()
+        val slowExtras = object : HaBackend by demo {
+            override suspend fun get(path: String): String = if (path.contains("print_history")) gate.await() else demo.get(path)
+        }
+        extrasField.set(Repo, slowExtras)
+        val loadingPrinter = variant(
+            remove = listOf("sensor.print_weight", "sensor.print_length", "image.cover_image", "image.image", "sensor.current_layer", "sensor.total_layers", "sensor.subtask_name"),
+            set = arrayOf("sensor.print_status" to entity("running"), "sensor.remaining_time" to entity("0")),
+        )
+        Repo.state.value = UiState(on = true, printers = listOf(loadingPrinter), live = true)
+        Nav.stack.clear(); Nav.go(Screen.JobDetails)
+        mode.value = "root"
+        compose.waitForIdle()
+        compose.onNodeWithText("Loading model preview...").assertExists()
+        compose.onNodeWithText("Calculating from slice data...").assertExists()
+        compose.onNodeWithText("Calculating...").assertExists()
+        gate.complete("""{"files":[]}""")
+        compose.waitForIdle()
+
+        // 7. extras == null + Root routes Screen.JobDetails with running printer
+        extrasField.set(Repo, null)
+        Repo.state.value = UiState(on = true, printers = listOf(running), live = true)
+        Nav.stack.clear(); Nav.go(Screen.JobDetails)
+        compose.waitForIdle()
+        compose.onNodeWithText("Print Details").assertExists()
+    }
 }

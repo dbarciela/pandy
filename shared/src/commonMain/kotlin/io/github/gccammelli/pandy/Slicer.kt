@@ -324,6 +324,21 @@ suspend fun readPreviewMeshes(data: ByteArray, modelSettings: String? = null): M
     return previewMeshes(model3d, modelSources, plateObjectIds(model), objectExtruders(model))
 }
 
+/** Reads a single plate's 3D preview mesh via random-access zip reads, without downloading the entire 3MF. */
+suspend fun readPreviewMesh(totalSize: Long, plate: Int?, fetch: suspend (offset: Long, len: Int) -> ByteArray): PreviewMesh? {
+    suspend fun entry(vararg names: String) =
+        zipEntry(totalSize, names.map { Regex(it, RegexOption.IGNORE_CASE) }, MAX_PREVIEW_ENTRY_BYTES, fetch)?.second?.decodeToString()
+    val model3d = entry(Regex.escape(ROOT_MODEL_PATH), ".*/3dmodel\\.model") ?: return null
+    val modelSettings = entry("Metadata/model_settings\\.config").orEmpty()
+    val modelSources = mutableMapOf(ROOT_MODEL_PATH to xmlObjects(model3d))
+    componentPaths(model3d).forEach { path ->
+        entry(Regex.escape(path))?.let { modelSources[path] = xmlObjects(it) }
+    }
+    val meshes = previewMeshes(model3d, modelSources, plateObjectIds(modelSettings), objectExtruders(modelSettings))
+    return (plate?.let { meshes[it] } ?: meshes.values.firstOrNull())
+}
+
+internal const val MAX_PREVIEW_3MF_BYTES = 16L * 1024 * 1024
 private const val MAX_PREVIEW_TRIANGLES = 20_000
 private const val MAX_PREVIEW_ENTRY_BYTES = 8L * 1024 * 1024
 private const val ROOT_MODEL_PATH = "3D/3dmodel.model"
