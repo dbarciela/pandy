@@ -90,11 +90,45 @@ fun modelName(code: String?, serial: String = ""): String = when {
 /** X1 and H2 cameras stream RTSP; P1 and A1 send JPEG frames. */
 fun rtspCamera(model: String) = model.startsWith("X1") || model.startsWith("H2") || model.startsWith("P2") || model.startsWith("X2")
 
-/** Merges a report into the last one: printers (P1, A1) send only what changed. Objects merge; arrays and values replace. */
+/**
+ * Merges a report into the last one: printers (P1, A1) send only what changed.
+ * Objects merge; values and most arrays replace. For the `"ams"` array, full lists (where every entry carries
+ * `"tray"`, or an empty array when all units are unplugged) replace removed units while keeping per-unit fields
+ * merged by id in the reported order; partial delta entries merge by id while preserving omitted units and order.
+ */
 fun deepMerge(old: JsonObject, new: JsonObject): JsonObject = JsonObject(old + new.mapValues { (k, v) ->
     val o = old[k]
-    if (o is JsonObject && v is JsonObject) deepMerge(o, v) else v
+    if (o is JsonObject && v is JsonObject) deepMerge(o, v)
+    else if (k == "ams" && o is JsonArray && v is JsonArray) mergeAmsArray(o, v)
+    else v
 })
+
+private fun mergeAmsArray(old: JsonArray, new: JsonArray): JsonArray {
+    val newEntries = ArrayList<Pair<Int, JsonObject>>(new.size)
+    for (el in new) {
+        val o = el as? JsonObject ?: return new
+        val id = o.int("id") ?: return new
+        newEntries.add(id to o)
+    }
+    val oldById = LinkedHashMap<Int, JsonObject>(old.size)
+    for (el in old) {
+        val o = el as? JsonObject ?: return new
+        val id = o.int("id") ?: return new
+        oldById[id] = o
+    }
+    if (newEntries.isEmpty()) return new
+    if (newEntries.all { it.second.containsKey("tray") }) {
+        return JsonArray(newEntries.map { (id, n) ->
+            val prev = oldById[id]
+            if (prev != null) deepMerge(prev, n) else n
+        })
+    }
+    for ((id, n) in newEntries) {
+        val prev = oldById[id]
+        oldById[id] = if (prev != null) deepMerge(prev, n) else n
+    }
+    return JsonArray(oldById.values.toList())
+}
 
 private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull
 private fun JsonObject.int(k: String) = str(k)?.toDoubleOrNull()?.toInt()
