@@ -657,4 +657,57 @@ class LanBoundaryTest {
         assertEquals("right", fallbackNozzles["ams1"])
         assertNull(fallbackNozzles["ams2"])
     }
+
+    @Test fun deepMergeMergesAmsByIdAcrossDeltasUnplugsMissingIdsAndOrdering() {
+        fun amsList(r: JsonObject) = (r.o("print")?.o("ams")?.a("ams") ?: JsonArray(emptyList())).mapNotNull { it as? JsonObject }
+
+        val initial = obj("""{"print":{"ams":{"ams":[
+            {"id":"0","model":"AMS 2 Pro","dry_setting":{"dry_temperature":55,"dry_duration":6},"tray":[{"id":0,"tray_type":"PLA"}]},
+            {"id":"1","model":"AMS","temp":28.0,"tray":[{"id":0,"tray_type":"PETG"}]}
+        ]}}}""")
+
+        // 1. Delta omitting unit 0 preserves unit 0, merges unit 1 fields, and keeps [0, 1] order
+        val deltaOmit = obj("""{"print":{"ams":{"ams":[{"id":"1","humidity":2}]}}}""")
+        val afterDeltaOmit = deepMerge(initial, deltaOmit)
+        val deltaList = amsList(afterDeltaOmit)
+        assertEquals(listOf("0", "1"), deltaList.map { it.s("id") })
+        assertEquals("55", deltaList[0].o("dry_setting")?.s("dry_temperature"))
+        assertEquals("28.0", deltaList[1].s("temp"))
+        assertEquals("2", deltaList[1].s("humidity"))
+
+        // Delta adding a brand-new unit appends it at the end while keeping existing order
+        val deltaNewUnit = obj("""{"print":{"ams":{"ams":[{"id":"128","temp":45.0}]}}}""")
+        val afterDeltaNew = deepMerge(afterDeltaOmit, deltaNewUnit)
+        assertEquals(listOf("0", "1", "128"), amsList(afterDeltaNew).map { it.s("id") })
+
+        // 2. Full status report drops unplugged unit 1 while preserving unit 0's prior fields and adds new unit 2
+        val fullAfterUnplug = obj("""{"print":{"ams":{"ams":[
+            {"id":"2","model":"AMS","tray":[]},
+            {"id":"0","temp":31.5,"tray":[{"id":0,"tray_type":"PLA"}]}
+        ]}}}""")
+        val afterUnplug = deepMerge(afterDeltaOmit, fullAfterUnplug)
+        val unplugList = amsList(afterUnplug)
+        // 3. Unit ordering in full reports follows the firmware's reported order [2, 0]
+        assertEquals(listOf("2", "0"), unplugList.map { it.s("id") })
+        assertEquals("55", unplugList[1].o("dry_setting")?.s("dry_temperature"))
+        assertEquals("31.5", unplugList[1].s("temp"))
+
+        // Empty full array drops all unplugged units
+        val emptyFull = obj("""{"print":{"ams":{"ams":[]}}}""")
+        assertEquals(emptyList(), amsList(deepMerge(initial, emptyFull)))
+
+        // 4. Entries without an id, non-object entries, or non-array values replace cleanly rather than failing
+        val noIdNew = obj("""{"print":{"ams":{"ams":[{"temp":25.0}]}}}""")
+        assertEquals(noIdNew, deepMerge(initial, noIdNew))
+        val nonObjNew = obj("""{"print":{"ams":{"ams":["raw"]}}}""")
+        assertEquals(nonObjNew, deepMerge(initial, nonObjNew))
+        val noIdOld = obj("""{"print":{"ams":{"ams":[{"temp":22.0}]}}}""")
+        assertEquals(deltaOmit, deepMerge(noIdOld, deltaOmit))
+        val nonObjOld = obj("""{"print":{"ams":{"ams":["raw"]}}}""")
+        assertEquals(deltaOmit, deepMerge(nonObjOld, deltaOmit))
+        val nonArrayNew = obj("""{"print":{"ams":{"ams":null}}}""")
+        assertEquals(nonArrayNew, deepMerge(initial, nonArrayNew))
+        val nonArrayOld = obj("""{"print":{"ams":{"ams":null}}}""")
+        assertEquals(deltaOmit, deepMerge(nonArrayOld, deltaOmit))
+    }
 }
